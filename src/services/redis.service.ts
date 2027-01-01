@@ -38,11 +38,15 @@ export interface RedisExecutionResult<T> {
 export class RedisCircuitBreaker {
   private state: RedisCircuitState = "closed";
   private openedAt = 0;
+  private readonly cooldownMs: number;
+  private readonly now: () => number;
 
   constructor(
-    private readonly cooldownMs: number,
-    private readonly now: () => number = Date.now,
+    cooldownMs: number,
+    now: () => number = Date.now,
   ) {
+    this.cooldownMs = cooldownMs;
+    this.now = now;
     if (!Number.isFinite(cooldownMs) || cooldownMs < 1) {
       throw new Error("Redis circuit-breaker cooldown must be a positive number of milliseconds");
     }
@@ -86,11 +90,16 @@ export class RedisService {
   private readonly warn: RedisLogger;
   private readonly warningIntervalMs: number;
   private readonly circuitBreaker: RedisCircuitBreaker;
+  private readonly cacheAsideCounters = { calls: 0, hits: 0, misses: 0, joins: 0, sourceLoads: 0 };
+  private readonly operationMetrics = new Map<string, { calls: number; successes: number; failures: number; latencySamplesMs: number[] }>();
+  private readonly sourceLoadLatencySamplesMs: number[] = [];
+  private readonly config: RedisServiceConfig;
 
   constructor(
-    private readonly config: RedisServiceConfig,
+    config: RedisServiceConfig,
     dependencies: RedisServiceDependencies = {},
   ) {
+    this.config = config;
     this.status = config.enabled ? "degraded" : "disabled";
     this.createClient = dependencies.createClient ?? ((value) => new Redis({
       url: value.url,
@@ -121,9 +130,63 @@ export class RedisService {
     return this.config.enabled;
   }
 
+  /** Safe process-local diagnostics; never includes Redis URL, token or keys. */
+  getMetrics() {
+    const summarize = (values: number[]) => {
+      if (!values.length) return { sampleCount: 0, p50Ms: null, p95Ms: null, p99Ms: null };
+      const sorted = [...values].sort((a, b) => a - b);
+      const percentile = (p: number) => {
+        const value = sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1))];
+        return typeof value === "number" ? Number(value.toFixed(2)) : null;
+      };
+      return { sampleCount: sorted.length, p50Ms: percentile(0.50), p95Ms: percentile(0.95), p99Ms: percentile(0.99) };
+    };
+    const operations = Object.fromEntries([...this.operationMetrics.entries()].map(([name, value]) => [name, {
+      calls: value.calls, successes: value.successes, failures: value.failures, latency: summarize(value.latencySamplesMs),
+    }]));
+    return {
+      enabled: this.config.enabled,
+      health: this.getHealthStatus(),
+      circuit: this.getCircuitState(),
+      cacheAside: {
+        ...this.cacheAsideCounters,
+        inFlightLoads: this.inFlightLoads.size,
+        hitRate: this.cacheAsideCounters.calls
+          ? Number((this.cacheAsideCounters.hits / this.cacheAsideCounters.calls).toFixed(4))
+          : null,
+      },
+      sourceLoadLatency: summarize(this.sourceLoadLatencySamplesMs),
+      redisOperations: operations,
+    };
+  }
+
+  private recordOperationMetric(operation: string, success: boolean, elapsedMs: number): void {
+    const current = this.operationMetrics.get(operation) ?? { calls: 0, successes: 0, failures: 0, latencySamplesMs: [] };
+    current.calls += 1;
+    if (success) current.successes += 1;
+    else current.failures += 1;
+    current.latencySamplesMs.push(Math.max(0, elapsedMs));
+    if (current.latencySamplesMs.length > 512) current.latencySamplesMs.shift();
+    this.operationMetrics.set(operation, current);
+  }
+
   /** Exposed only to the Upstash rate limiter; use runWithCircuit for commands. */
   getRawClient(): Redis | null {
     return this.getClientOrNull() as unknown as Redis | null;
+  }
+
+  /**
+   * Exposes the already-shared Upstash client to isolated subsystems such as
+   * dispatch GEO. This accessor deliberately does not acquire or mutate the
+   * cache/rate-limit circuit breaker when client construction fails.
+   */
+  getRawClientForIndependentSubsystem(): Redis | null {
+    if (!this.config.enabled) return null;
+    if (!this.client) {
+      try { this.client = this.createClient(this.config); }
+      catch { return null; }
+    }
+    return this.client as unknown as Redis;
   }
 
   private getClientOrNull(): RedisCommandClient | null {
@@ -164,24 +227,32 @@ export class RedisService {
     action: (client: RedisCommandClient) => Promise<T>,
   ): Promise<RedisExecutionResult<T>> {
     if (!this.config.enabled) return { available: false };
-
+    const startedAt = Date.now();
+    let succeeded = false;
     const permit = this.circuitBreaker.acquire();
     if (permit === "blocked") {
       this.status = "degraded";
+      this.recordOperationMetric(operation, false, Date.now() - startedAt);
       return { available: false };
     }
 
     const client = this.getClientOrNull();
-    if (!client) return { available: false };
+    if (!client) {
+      this.recordOperationMetric(operation, false, Date.now() - startedAt);
+      return { available: false };
+    }
 
     try {
       if (permit === "probe") await client.ping();
       const value = await action(client);
       this.markConnected();
+      succeeded = true;
       return { available: true, value };
     } catch {
       this.markDegraded(operation);
       return { available: false };
+    } finally {
+      this.recordOperationMetric(operation, succeeded, Date.now() - startedAt);
     }
   }
 
@@ -236,17 +307,34 @@ export class RedisService {
     return result.available;
   }
 
-  /** Cache-aside with per-process request coalescing; TTL is mandatory. */
+  /**
+   * Cache-aside with per-process single-flight across the complete cache read +
+   * source load + cache write. Coalescing only after GET allowed a burst of
+   * simultaneous misses to send one Redis GET per caller before sharing the
+   * MongoDB loader; registering first coalesces both Redis and MongoDB work.
+   * TTL is mandatory and MongoDB remains authoritative on every cache miss.
+   */
   async cacheAside<T>(key: string, ttlSeconds: number, loader: () => Promise<T>): Promise<T> {
-    const cached = await this.get<T>(key);
-    if (cached !== null) return cached;
-
+    this.cacheAsideCounters.calls += 1;
     const fullKey = this.key(key);
     const existing = this.inFlightLoads.get(fullKey) as Promise<T> | undefined;
-    if (existing) return existing;
+    if (existing) {
+      this.cacheAsideCounters.joins += 1;
+      return existing;
+    }
 
     const pending = (async () => {
+      const cached = await this.get<T>(key);
+      if (cached !== null) {
+        this.cacheAsideCounters.hits += 1;
+        return cached;
+      }
+      this.cacheAsideCounters.misses += 1;
+      const sourceStartedAt = Date.now();
       const value = await loader();
+      this.cacheAsideCounters.sourceLoads += 1;
+      this.sourceLoadLatencySamplesMs.push(Math.max(0, Date.now() - sourceStartedAt));
+      if (this.sourceLoadLatencySamplesMs.length > 512) this.sourceLoadLatencySamplesMs.shift();
       // Avoid retrying a failed cache write during the same request. The source
       // data has already been loaded from MongoDB and remains authoritative.
       if (this.status === "connected") await this.set(key, value, ttlSeconds);

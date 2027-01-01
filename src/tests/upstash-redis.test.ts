@@ -13,6 +13,7 @@ function makeRedisClient(options: { failGet?: boolean; failSet?: boolean; failDe
   const ttls = new Map<string, number>();
   const calls: string[][] = [];
   let pingCalls = 0;
+  let getCalls = 0;
   const client = {
     ping: async () => {
       pingCalls += 1;
@@ -20,6 +21,7 @@ function makeRedisClient(options: { failGet?: boolean; failSet?: boolean; failDe
       return "PONG";
     },
     get: async <T>(key: string) => {
+      getCalls += 1;
       if (options.failGet) throw new Error("simulated cache read failure");
       return (values.has(key) ? values.get(key) : null) as T | null;
     },
@@ -36,7 +38,7 @@ function makeRedisClient(options: { failGet?: boolean; failSet?: boolean; failDe
       return keys.length;
     },
   } as unknown as RedisCommandClient;
-  return { client, values, ttls, calls, get pingCalls() { return pingCalls; } };
+  return { client, values, ttls, calls, get pingCalls() { return pingCalls; }, get getCalls() { return getCalls; } };
 }
 
 function makeRequest(path = "/api/test", ip = "203.0.113.10") {
@@ -160,6 +162,33 @@ test("cache hit/miss uses one MongoDB load and applies an explicit TTL", async (
   assert.deepEqual(second, first);
   assert.equal(loads, 1);
   assert.equal(fake.ttls.get("byloop:test:v1:restaurant-catalogue:source:v1"), 60);
+});
+
+test("cache-aside coalesces concurrent Redis GET misses as well as the MongoDB source load", async () => {
+  let getCalls = 0;
+  let loadCalls = 0;
+  let releaseGet: (() => void) | undefined;
+  const client = {
+    ping: async () => "PONG",
+    get: async () => { getCalls += 1; await new Promise<void>((resolve) => { releaseGet = resolve; }); return null; },
+    set: async () => "OK",
+    del: async () => 1,
+  } as unknown as RedisCommandClient;
+  const service = new RedisService({ enabled: true, url: "https://unused.upstash.io", token: "test", keyPrefix: "byloop:test:v1:" }, {
+    createClient: () => client,
+  });
+  await service.initialize();
+  const requests = Array.from({ length: 20 }, () => service.cacheAside("shared:key", 30, async () => {
+    loadCalls += 1;
+    return { source: "mongo" };
+  }));
+  // Let the first coalesced GET reach the mock before releasing it.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  releaseGet?.();
+  const results = await Promise.all(requests);
+  assert.equal(getCalls, 1);
+  assert.equal(loadCalls, 1);
+  assert.ok(results.every((result) => result.source === "mongo"));
 });
 
 test("Redis command failures degrade safely and cache-aside returns fresh MongoDB data", async () => {

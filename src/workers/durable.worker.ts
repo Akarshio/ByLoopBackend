@@ -1,16 +1,53 @@
-import { DurableJob, DeliveryJob, FoodOrder, RideBooking, RideGpsSample, RidePaymentDispute, Captain, CaptainSuspension, CaptainStrikePolicy, CouponReservation } from "../models/index.js";
+import { randomUUID } from "node:crypto";
+import { DurableJob, DeliveryJob, FoodOrder, RideBooking, RideGpsSample, RidePaymentDispute, Captain, CaptainSuspension, CaptainStrikePolicy, CouponReservation, DurableWorkerHeartbeat } from "../models/index.js";
+import { buildDurableWorkerIdentity } from "../services/durable-worker-identity-policy.js";
 import { env } from "../config/env.js";
 import { createDeliveryJobForReadyOrder } from "../services/delivery.service.js";
 import { dispatchOrderAlert } from "../services/alert-dispatcher.service.js";
 import { dispatchCaptainSearch, queueCaptainDispatch } from "../services/dispatch.service.js";
 import { reconcileCouponReservation } from "../services/foodOrder.service.js";
 import { expireSearchingRide, rideSearchExpiryAt } from "../services/ride.service.js";
+import { processCoalescedRestaurantRankingRefresh, queueRestaurantRankingRefresh, recoverRestaurantRankingRefreshJob } from "../services/restaurantRanking.service.js";
+import { dispatchCaptainOfferNotification, dispatchCaptainSearchBatch, expireCaptainDispatchOffersBatch } from "../services/captain-dispatch-v2.service.js";
+import { pruneCaptainGeoMembershipBatch, reconcileCaptainGeoMembershipBatch, syncCaptainGeoMembership } from "../services/captain-geo-membership.service.js";
 
 let stopped = false;
 let running = false;
 let lastRecoveryAt = 0;
 let lastRideGpsCleanupAt = 0;
+let lastRankingRefreshQueuedAt = 0;
+let lastCaptainGeoReconcileAt = 0;
+let lastCaptainOfferExpiryAt = 0;
+let lastSuccessfulWorkerCycleAt: Date | null = null;
+let activeWorkerOperationStartedAt: Date | null = null;
+let lastWorkerErrorAt: Date | null = null;
+let failedWorkerJobs = 0;
+let heartbeatWriteChain: Promise<unknown> = Promise.resolve();
+const WORKER_HEARTBEAT_ID = buildDurableWorkerIdentity({
+  service: process.env.K_SERVICE ?? "byloop-worker",
+  revision: process.env.K_REVISION ?? "local",
+  processId: process.pid,
+  instanceNonce: randomUUID(),
+});
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function persistWorkerHeartbeat(status: "RUNNING" | "STOPPING" | "STOPPED") {
+  const now = new Date();
+  const payload = {
+    workerId: WORKER_HEARTBEAT_ID, status, heartbeatAt: now, expiresAt: new Date(now.getTime() + 60 * 60_000),
+    lastSuccessfulCycleAt: lastSuccessfulWorkerCycleAt,
+    activeOperationStartedAt: activeWorkerOperationStartedAt,
+    ...(lastWorkerErrorAt ? { lastErrorAt: lastWorkerErrorAt } : {}),
+    failedJobCount: failedWorkerJobs,
+  };
+  heartbeatWriteChain = heartbeatWriteChain.then(() => DurableWorkerHeartbeat.updateOne(
+    { workerId: WORKER_HEARTBEAT_ID }, { $set: payload, ...(status === "RUNNING" ? { $setOnInsert: { startedAt: now } } : {}) }, { upsert: true },
+  )).catch((error) => {
+    // Health remains stale when persistence fails; business work continues.
+    console.warn("[DURABLE WORKER] heartbeat persistence unavailable", error instanceof Error ? error.name : "UNKNOWN_ERROR");
+  });
+  return heartbeatWriteChain;
+}
 
 async function processJob(job: any) {
   if (job.type === "CREATE_FOOD_DELIVERY") {
@@ -25,7 +62,11 @@ async function processJob(job: any) {
     return;
   }
   if (job.type === "DISPATCH_CAPTAIN_SEARCH") {
-    await dispatchCaptainSearch(String(job.payload.jobId), String(job.payload.jobType));
+    await dispatchCaptainSearch(String(job.payload.jobId), String(job.payload.jobType), Number(job.payload.dispatchGeneration ?? 1));
+    return;
+  }
+  if (job.type === "DISPATCH_CAPTAIN_OFFER_NOTIFICATION") {
+    await dispatchCaptainOfferNotification(String(job.payload.offerId));
     return;
   }
   if (job.type === "RELEASE_COUPON_RESERVATION") {
@@ -34,6 +75,9 @@ async function processJob(job: any) {
   if (job.type === "EXPIRE_RIDE_SEARCH") {
     const result = await expireSearchingRide(String(job.payload.rideId));
     return result.deferUntil ? { deferUntil: result.deferUntil } : undefined;
+  }
+  if (job.type === "REBUILD_RESTAURANT_RANKINGS") {
+    return await processCoalescedRestaurantRankingRefresh(String(job._id));
   }
   throw new Error(`Unsupported durable job type: ${job.type}`);
 }
@@ -74,6 +118,7 @@ async function recoverMissingDurableTasks() {
       } }, { upsert: true });
     }
   }
+  await recoverRestaurantRankingRefreshJob();
 }
 
 
@@ -97,7 +142,10 @@ async function reactivateExpiredCaptains() {
     suspension.active = false; suspension.reactivatedAt = new Date();
     await suspension.save();
     const stillSuspended = await CaptainSuspension.exists({ captainId: suspension.captainId, active: true });
-    if (!stillSuspended) await Captain.updateOne({ _id: suspension.captainId, status: "SUSPENDED" }, { $set: { status: "ACTIVE", isAvailable: false } });
+    if (!stillSuspended) {
+      await Captain.updateOne({ _id: suspension.captainId, status: "SUSPENDED" }, { $set: { status: "ACTIVE", isAvailable: false, lastIdleStartedAt: null } });
+      await syncCaptainGeoMembership(String(suspension.captainId)).catch(() => undefined);
+    }
   }
 }
 
@@ -111,55 +159,132 @@ async function claimOne() {
   }, { $set: { status: "PROCESSING", leaseUntil: new Date(now.getTime() + 60_000) }, $inc: { attempts: 1 } }, { new: true, sort: { dueAt: 1 } });
 }
 
+async function claimAdditionalDispatchSearchJob() {
+  const now = new Date();
+  return DurableJob.findOneAndUpdate({
+    type: "DISPATCH_CAPTAIN_SEARCH", status: "PENDING", dueAt: { $lte: now },
+    $or: [{ nextAttemptAt: null }, { nextAttemptAt: { $lte: now } }],
+  }, { $set: { status: "PROCESSING", leaseUntil: new Date(now.getTime() + 60_000) }, $inc: { attempts: 1 } }, { new: true, sort: { dueAt: 1 } });
+}
+
+async function finalizeDurableJobs(jobs: any[]) {
+  await DurableJob.updateMany({ _id: { $in: jobs.map((job) => job._id) }, status: "PROCESSING" }, { $set: { status: "COMPLETED", leaseUntil: null, lastError: null } });
+}
+
+async function retryDurableJobs(jobs: any[], error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  await Promise.all(jobs.map(async (job) => {
+    const final = job.attempts >= job.maxAttempts;
+    const delay = Math.min(15 * 60_000, 1_000 * 2 ** Math.min(job.attempts, 10));
+    await DurableJob.updateOne({ _id: job._id, status: "PROCESSING" }, { $set: {
+      status: final ? "FAILED" : "PENDING", leaseUntil: null,
+      nextAttemptAt: final ? null : new Date(Date.now() + delay), lastError: message.slice(0, 1000),
+    } });
+  }));
+}
+
 export async function runDurableWorker() {
   if (running) return;
   running = true;
   stopped = false;
-  while (!stopped) {
-    let claimed = false;
-    try {
-      await reactivateExpiredCaptains();
-      if (Date.now() - lastRecoveryAt >= 15_000) {
-        await recoverMissingDurableTasks();
-        lastRecoveryAt = Date.now();
-      }
-      if (Date.now() - lastRideGpsCleanupAt >= 24 * 60 * 60_000) {
-        await cleanupExpiredRideGpsSamples();
-        lastRideGpsCleanupAt = Date.now();
-      }
-      for (let i = 0; i < env.workerBatchSize && !stopped; i += 1) {
-        const job = await claimOne();
-        if (!job) break;
-        claimed = true;
-        try {
-          const outcome = await processJob(job);
-          if (outcome && typeof outcome === "object" && outcome.deferUntil instanceof Date) {
-            await DurableJob.updateOne({ _id: job._id, status: "PROCESSING" }, { $set: {
-              status: "PENDING", dueAt: outcome.deferUntil, nextAttemptAt: null, attempts: 0,
-              leaseUntil: null, lastError: "Ride has not reached its configured dispatch-search expiry window yet.",
-            } });
-          } else if (outcome === "DEFER") {
-            await DurableJob.updateOne({ _id: job._id, status: "PROCESSING" }, { $set: { status: "PENDING", dueAt: new Date(Date.now() + 15 * 60_000), nextAttemptAt: null, attempts: 0, leaseUntil: null, lastError: "Provider has not confirmed a terminal payment state; coupon reservation remains active." } });
-          } else {
-            await DurableJob.updateOne({ _id: job._id, status: "PROCESSING" }, { $set: { status: "COMPLETED", leaseUntil: null, lastError: null } });
-          }
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          const final = job.attempts >= job.maxAttempts;
-          const delay = Math.min(15 * 60_000, 1_000 * 2 ** Math.min(job.attempts, 10));
-          await DurableJob.updateOne({ _id: job._id, status: "PROCESSING" }, { $set: {
-            status: final ? "FAILED" : "PENDING", leaseUntil: null,
-            nextAttemptAt: final ? null : new Date(Date.now() + delay), lastError: message.slice(0, 1000),
-          } });
-          console.error(`[DURABLE JOB] ${job.type} ${job.key}: ${message}`);
+  (globalThis as any).__byloopDurableWorkerStartedAt = Date.now();
+  await persistWorkerHeartbeat("RUNNING");
+  const heartbeatTimer = setInterval(() => { void persistWorkerHeartbeat("RUNNING"); }, 10_000);
+  heartbeatTimer.unref?.();
+  try {
+    while (!stopped) {
+      let claimed = false;
+      let cycleFailed = false;
+      activeWorkerOperationStartedAt = new Date();
+      await persistWorkerHeartbeat("RUNNING");
+      try {
+        await reactivateExpiredCaptains();
+        if (Date.now() - lastRecoveryAt >= 15_000) {
+          await recoverMissingDurableTasks();
+          lastRecoveryAt = Date.now();
         }
+        if (Date.now() - lastRideGpsCleanupAt >= 24 * 60 * 60_000) {
+          await cleanupExpiredRideGpsSamples();
+          lastRideGpsCleanupAt = Date.now();
+        }
+        if (Date.now() - lastRankingRefreshQueuedAt >= 5 * 60_000) {
+          await queueRestaurantRankingRefresh("PERIODIC_RECONCILIATION", undefined, String(Math.floor(Date.now() / (5 * 60_000))));
+          lastRankingRefreshQueuedAt = Date.now();
+        }
+        if (env.captainDispatchV2Mode !== "off" && Date.now() - lastCaptainGeoReconcileAt >= 30_000) {
+          await reconcileCaptainGeoMembershipBatch(200);
+          await pruneCaptainGeoMembershipBatch(200);
+          lastCaptainGeoReconcileAt = Date.now();
+        }
+        if (env.captainDispatchV2Mode === "active" && Date.now() - lastCaptainOfferExpiryAt >= 15_000) {
+          await expireCaptainDispatchOffersBatch(200);
+          lastCaptainOfferExpiryAt = Date.now();
+        }
+        for (let i = 0; i < env.workerBatchSize && !stopped; i += 1) {
+          const job = await claimOne();
+          if (!job) break;
+          claimed = true;
+          if (job.type === "DISPATCH_CAPTAIN_SEARCH" && env.captainDispatchV2Mode === "active") {
+            const batch = [job];
+            try {
+              if (env.captainDispatchBatchWindowMs > 0) await sleep(env.captainDispatchBatchWindowMs);
+              for (let j = 1; j < env.captainDispatchMaxBatchJobs; j += 1) {
+                const additional = await claimAdditionalDispatchSearchJob();
+                if (!additional) break;
+                batch.push(additional);
+              }
+              await dispatchCaptainSearchBatch(batch.map((item) => ({ jobId: String(item.payload.jobId), jobType: String(item.payload.jobType) as "FOOD_DELIVERY" | "BIKE_RIDE" })));
+              await finalizeDurableJobs(batch);
+            } catch (error) {
+              failedWorkerJobs += batch.length;
+              lastWorkerErrorAt = new Date();
+              await retryDurableJobs(batch, error);
+              const message = error instanceof Error ? error.message : String(error);
+              console.error(`[DURABLE JOB] captain dispatch batch (${batch.length}): ${message}`);
+            }
+            continue;
+          }
+          try {
+            const outcome = await processJob(job);
+            if (outcome && typeof outcome === "object" && outcome.deferUntil instanceof Date) {
+              await DurableJob.updateOne({ _id: job._id, status: "PROCESSING" }, { $set: {
+                status: "PENDING", dueAt: outcome.deferUntil, nextAttemptAt: null, attempts: 0,
+                leaseUntil: null, lastError: `Deferred until the active ${String(job.type)} operation can be retried.`,
+              } });
+            } else if (outcome === "DEFER") {
+              await DurableJob.updateOne({ _id: job._id, status: "PROCESSING" }, { $set: { status: "PENDING", dueAt: new Date(Date.now() + 15 * 60_000), nextAttemptAt: null, attempts: 0, leaseUntil: null, lastError: "Provider has not confirmed a terminal payment state; coupon reservation remains active." } });
+            } else {
+              await DurableJob.updateOne({ _id: job._id, status: "PROCESSING" }, { $set: { status: "COMPLETED", leaseUntil: null, lastError: null } });
+            }
+          } catch (error) {
+            failedWorkerJobs += 1;
+            lastWorkerErrorAt = new Date();
+            const message = error instanceof Error ? error.message : String(error);
+            const final = job.attempts >= job.maxAttempts;
+            const delay = Math.min(15 * 60_000, 1_000 * 2 ** Math.min(job.attempts, 10));
+            await DurableJob.updateOne({ _id: job._id, status: "PROCESSING" }, { $set: {
+              status: final ? "FAILED" : "PENDING", leaseUntil: null,
+              nextAttemptAt: final ? null : new Date(Date.now() + delay), lastError: message.slice(0, 1000),
+            } });
+            console.error(`[DURABLE JOB] ${job.type} ${job.key}: ${message}`);
+          }
+        }
+      } catch (error) {
+        cycleFailed = true;
+        lastWorkerErrorAt = new Date();
+        console.error("[DURABLE WORKER] polling error", error);
       }
-    } catch (error) {
-      console.error("[DURABLE WORKER] polling error", error);
+      activeWorkerOperationStartedAt = null;
+      if (!cycleFailed) lastSuccessfulWorkerCycleAt = new Date();
+      await persistWorkerHeartbeat("RUNNING");
+      if (!claimed) await sleep(env.workerPollMs);
     }
-    if (!claimed) await sleep(env.workerPollMs);
+  } finally {
+    clearInterval(heartbeatTimer);
+    activeWorkerOperationStartedAt = null;
+    await persistWorkerHeartbeat("STOPPED");
+    running = false;
   }
-  running = false;
 }
 
 export function stopDurableWorker() { stopped = true; }

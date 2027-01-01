@@ -4,12 +4,14 @@ import { authenticate } from "../middleware/auth.js";
 import { requireCustomer, requireAdmin } from "../middleware/principal.js";
 import { asyncHandler, ok, routeParam } from "../lib/http.js";
 import { HttpError } from "../lib/errors.js";
+import { holdIncentivesForRefund, resolveIncentivesForRefund } from "../services/incentive.service.js";
 import { Payment, FoodOrder, Refund, PaymentWebhookEvent } from "../models/index.js";
 import { inTransaction } from "../lib/transaction.js";
 import { verifyGatewaySignature, createGatewayQr } from "../services/razorpay.service.js";
 import { markFoodPaymentCaptured, markFoodPaymentFailed } from "../services/foodOrder.service.js";
 import { verifyHmac, sha256 } from "../lib/crypto.js";
 import { env } from "../config/env.js";
+import { getGatewayPaymentStatusAfterRefund, getRemainingRefundablePaise, normalizeCustomerRefundReason, buildCustomerRefundRequestFingerprint, isSameCustomerRefundRequestReplay, customerRefundRejectedBeforeCreateOutcome, customerRefundIdempotencyConflictOutcome } from "../lib/manualRestaurantRefundPolicy.js";
 
 const router = Router();
 router.post("/payments/razorpay/verify", authenticate, asyncHandler(async (req, res) => {
@@ -75,7 +77,7 @@ router.post("/razorpay/webhook", asyncHandler(async (req, res) => {
       // It may be matched only when exactly one approved request has the same payment and amount.
       const gatewayPayment = await Payment.findOne({ gatewayPaymentId: String(refundEntity.payment_id) }).select("_id").lean();
       if (gatewayPayment) {
-        const candidates = await Refund.find({ paymentId: gatewayPayment._id, amountPaise: Number(refundEntity.amount), status: "APPROVED" }).limit(2);
+        const candidates = await Refund.find({ paymentId: gatewayPayment._id, amountPaise: Number(refundEntity.amount), status: "APPROVED", refundMethod: { $ne: "MANUAL_RESTAURANT" } }).limit(2);
         const [candidate] = candidates;
         if (candidates.length > 1) throw new HttpError(409, "Multiple approved refund requests match this gateway event; manual reconciliation is required", "REFUND_MAPPING_AMBIGUOUS");
         if (candidate) refund = candidate;
@@ -89,13 +91,15 @@ router.post("/razorpay/webhook", asyncHandler(async (req, res) => {
       if (!refundPayment || (refundEntity.payment_id && String(refundEntity.payment_id) !== String(refundPayment.gatewayPaymentId))) {
         throw new HttpError(409, "Razorpay refund payment reference does not match", "REFUND_PAYMENT_MISMATCH");
       }
+      let rankingRefreshOrderId: string | null = null;
       await inTransaction(async session => {
         const claimed = await Refund.findOneAndUpdate(
-          { _id: refund._id, status: { $in: ["APPROVED", "REFUND_PROCESSING"] }, amountPaise: Number(refundEntity.amount) },
-          { $set: { status: nextStatus, gatewayRefundId: String(refundEntity.id) } },
+          { _id: refund._id, status: { $in: ["APPROVED", "REFUND_PROCESSING"] }, amountPaise: Number(refundEntity.amount), refundMethod: { $ne: "MANUAL_RESTAURANT" } },
+          { $set: { status: nextStatus, refundMethod: "GATEWAY", gatewayRefundId: String(refundEntity.id) } },
           { new: true, session },
         );
         if (!claimed) return;
+        rankingRefreshOrderId = String(claimed.orderId);
         const payment = await Payment.findById(claimed.paymentId).session(session);
         if (!payment) return;
         // Both provider-confirmed success and failure close the reservation. An
@@ -106,18 +110,27 @@ router.post("/razorpay/webhook", asyncHandler(async (req, res) => {
           { session },
         );
         if (reservationRelease.modifiedCount !== 1) throw new HttpError(409, "Refund reservation balance is inconsistent; manual reconciliation is required", "REFUND_RESERVATION_MISMATCH");
-        const [completed, pendingCount] = await Promise.all([
-          Refund.find({ paymentId: payment._id, status: "REFUNDED" }).session(session).lean(),
-          Refund.countDocuments({ paymentId: payment._id, status: { $in: ["REQUESTED", "UNDER_REVIEW", "APPROVED", "REFUND_PROCESSING"] } }).session(session),
+        const [gatewayCompleted, gatewayPendingCount] = await Promise.all([
+          Refund.find({ paymentId: payment._id, status: "REFUNDED", refundMethod: { $ne: "MANUAL_RESTAURANT" } }).session(session).lean(),
+          Refund.countDocuments({ paymentId: payment._id, status: { $in: ["REQUESTED", "UNDER_REVIEW", "APPROVED", "REFUND_PROCESSING"] }, refundMethod: { $ne: "MANUAL_RESTAURANT" } }).session(session),
         ]);
-        const refunded = completed.reduce((sum, item: any) => sum + Number(item.amountPaise), 0);
-        const refreshed = await Payment.findById(payment._id).session(session);
-        if (refreshed) {
-          refreshed.status = pendingCount ? "REFUND_PENDING" : refunded >= refreshed.amountPaise ? "REFUNDED" : refunded > 0 ? "PARTIALLY_REFUNDED" : "CAPTURED";
-          await refreshed.save({ session });
-          await FoodOrder.updateOne({ _id: claimed.orderId }, { $set: { paymentStatus: refreshed.status === "REFUNDED" ? "REFUNDED" : refreshed.status === "PARTIALLY_REFUNDED" ? "PARTIALLY_REFUNDED" : "PAID" } }, { session });
+        const gatewayRefundedPaise = gatewayCompleted.reduce((sum, item: any) => sum + Number(item.amountPaise), 0);
+        const gatewayStatus = getGatewayPaymentStatusAfterRefund({ capturedAmountPaise: Number(payment.amountPaise), gatewayRefundedPaise, pendingGatewayRefundCount: gatewayPendingCount });
+        await Payment.updateOne({ _id: payment._id }, { $set: { status: gatewayStatus } }, { session });
+        await FoodOrder.updateOne({ _id: claimed.orderId }, { $set: { paymentStatus: gatewayStatus === "REFUNDED" ? "REFUNDED" : gatewayStatus === "PARTIALLY_REFUNDED" ? "PARTIALLY_REFUNDED" : "PAID" } }, { session });
+        if (nextStatus === "REFUNDED") {
+          await resolveIncentivesForRefund(claimed.orderId, claimed._id, "REFUNDED", session);
+        } else {
+          await resolveIncentivesForRefund(claimed.orderId, claimed._id, "REJECTED_OR_FAILED", session);
         }
       });
+      if (rankingRefreshOrderId) {
+        const affectedOrder: any = await FoodOrder.findById(rankingRefreshOrderId).select("restaurantId").lean();
+        if (affectedOrder?.restaurantId) {
+          const { queueRestaurantRankingRefresh } = await import("../services/restaurantRanking.service.js");
+          await queueRestaurantRankingRefresh("FOOD_ORDER_REFUND_STATUS_CHANGED", String(affectedOrder.restaurantId), String(refund._id));
+        }
+      }
     }
   }
   try {
@@ -133,47 +146,98 @@ router.get("/orders/customer/:orderId/refunds", authenticate, asyncHandler(async
   const customer = await requireCustomer(req);
   const order = await FoodOrder.findOne({ _id: routeParam(req, "orderId"), customerId: customer._id }).select("_id").lean();
   if (!order) throw new HttpError(404, "Order not found", "ORDER_NOT_FOUND");
-  ok(res, await Refund.find({ orderId: order._id, customerId: customer._id }).sort({ createdAt: -1 }).lean());
+  ok(res, await Refund.find({ orderId: order._id, customerId: customer._id }).select("_id amountPaise reason status refundMethod manualRefundAmountPaise manualRefundConfirmedAt manualRefundExternalReference gatewayRefundId createdAt updatedAt").sort({ createdAt: -1 }).lean());
 }));
 
 router.post("/orders/customer/:orderId/refunds", authenticate, asyncHandler(async (req, res) => {
   const customer = await requireCustomer(req);
-  const body = z.object({ amountPaise: z.number().int().positive().optional(), reason: z.string().min(3).max(500), idempotencyKey: z.string().min(8).max(120) }).parse(req.body);
-  const order = await FoodOrder.findOne({ _id: routeParam(req, "orderId"), customerId: customer._id });
-  if (!order) throw new HttpError(404, "Order not found", "ORDER_NOT_FOUND");
-  const payment = order.paymentId ? await Payment.findById(order.paymentId) : null;
-  if (!payment || !payment.gatewayPaymentId) throw new HttpError(409, "Captured Razorpay payment was not found", "PAYMENT_NOT_CAPTURED");
-  const refund = await inTransaction(async session => {
-    const prior = await Refund.findOne({ idempotencyKey: body.idempotencyKey }).session(session);
-    if (prior) {
-      if (String(prior.customerId) !== String(customer._id) || String(prior.orderId) !== String(order._id)) throw new HttpError(409, "Idempotency key was already used for another refund", "IDEMPOTENCY_KEY_REUSED");
-      return prior;
+  const parsedBody = z.object({
+    amountPaise: z.number().int().positive().optional(),
+    reason: z.string().min(3).max(500),
+    idempotencyKey: z.string().trim().min(8).max(120),
+  }).safeParse(req.body);
+  // Schema rejection occurs before the transaction and before any financial
+  // reservation is attempted, so the client may safely replace this key.
+  if (!parsedBody.success) {
+    throw new HttpError(400, "The refund request is invalid", "REFUND_REQUEST_VALIDATION_FAILED", customerRefundRejectedBeforeCreateOutcome());
+  }
+  const body = parsedBody.data;
+  const orderId = routeParam(req, "orderId");
+  const reason = normalizeCustomerRefundReason(body.reason);
+  if (reason.length < 3 || reason.length > 500) throw new HttpError(400, "Refund reason must contain between 3 and 500 characters", "REFUND_REASON_INVALID", customerRefundRejectedBeforeCreateOutcome());
+  const requestType = body.amountPaise === undefined ? "FULL" as const : "PARTIAL" as const;
+  const replayInput = { customerId: String(customer._id), orderId, ...(body.amountPaise === undefined ? {} : { amountPaise: body.amountPaise }), requestType, reason };
+  const order = await FoodOrder.findOne({ _id: orderId, customerId: customer._id });
+  if (!order) throw new HttpError(404, "Order not found", "ORDER_NOT_FOUND", customerRefundRejectedBeforeCreateOutcome());
+
+  const resultForReplay = (prior: any) => {
+    if (!isSameCustomerRefundRequestReplay(prior, replayInput)) {
+      const belongsToThisCustomerAndOrder = String(prior?.customerId ?? "") === String(customer._id)
+        && String(prior?.orderId ?? "") === orderId;
+      throw new HttpError(
+        409,
+        "This idempotency key is already linked to another refund request. Refresh refund history and retry only the original request; do not submit a changed request with this key.",
+        "IDEMPOTENCY_KEY_REUSED",
+        customerRefundIdempotencyConflictOutcome(belongsToThisCustomerAndOrder ? {
+          existingRequest: {
+            refundId: String(prior._id), amountPaise: Number(prior.amountPaise),
+            status: String(prior.status), reason: String(prior.reason ?? ""), createdAt: prior.createdAt,
+          },
+        } : undefined),
+      );
     }
-    const liveOrder = await FoodOrder.findOne({ _id: order._id, customerId: customer._id }).session(session);
-    const livePayment = await Payment.findById(payment._id).session(session);
-    if (!liveOrder || !livePayment || !livePayment.gatewayPaymentId || !["PAID", "PARTIALLY_REFUNDED"].includes(liveOrder.paymentStatus)) {
-      throw new HttpError(409, "Only paid orders are eligible for refunds", "REFUND_NOT_ELIGIBLE");
-    }
-    const reserved = Number(livePayment.refundReservedPaise ?? 0);
-    const remaining = livePayment.amountPaise - reserved;
-    const amount = body.amountPaise ?? remaining;
-    if (amount <= 0 || amount > remaining) throw new HttpError(422, "Requested refund exceeds the remaining refundable amount", "REFUND_AMOUNT_INVALID", { remainingPaise: remaining });
-    const reserveFilter: any = { _id: livePayment._id };
-    if (reserved === 0) reserveFilter.$or = [{ refundReservedPaise: 0 }, { refundReservedPaise: { $exists: false } }];
-    else reserveFilter.refundReservedPaise = reserved;
-    const reserve = await Payment.updateOne(
-      reserveFilter,
-      { $inc: { refundReservedPaise: amount } },
-      { session },
-    );
-    if (reserve.modifiedCount !== 1) throw new HttpError(409, "Refund balance changed; retry the request", "REFUND_BALANCE_CHANGED");
-    const [created] = await Refund.create([{
-      orderId: liveOrder._id, paymentId: livePayment._id, customerId: customer._id,
-      amountPaise: amount, reason: body.reason, idempotencyKey: body.idempotencyKey, status: "REQUESTED",
-    }], { session });
-    return created;
-  });
-  ok(res, refund, 201);
+    return { refund: prior, reused: true };
+  };
+
+  let result: { refund: any; reused: boolean };
+  try {
+    result = await inTransaction(async session => {
+      const prior = await Refund.findOne({ idempotencyKey: body.idempotencyKey }).session(session);
+      if (prior) return resultForReplay(prior);
+
+      const liveOrder = await FoodOrder.findOne({ _id: order._id, customerId: customer._id }).session(session);
+      const livePayment = liveOrder?.paymentId ? await Payment.findById(liveOrder.paymentId).session(session) : null;
+      if (!liveOrder || !livePayment || !livePayment.gatewayPaymentId || !["CAPTURED", "REFUND_PENDING", "PARTIALLY_REFUNDED"].includes(livePayment.status) || !["PAID", "PARTIALLY_REFUNDED"].includes(liveOrder.paymentStatus)) {
+        throw new HttpError(409, "Only orders with an outstanding captured payment balance are eligible for refunds", "REFUND_NOT_ELIGIBLE", customerRefundRejectedBeforeCreateOutcome());
+      }
+      const completedRefunds = await Refund.find({ paymentId: livePayment._id, status: "REFUNDED" }).session(session).lean();
+      const completedPaise = completedRefunds.reduce((sum: number, item: any) => sum + Number(item.amountPaise), 0);
+      const reserved = Number(livePayment.refundReservedPaise ?? 0);
+      const remaining = getRemainingRefundablePaise({ capturedAmountPaise: Number(livePayment.amountPaise), completedRefundPaise: completedPaise, reservedRefundPaise: reserved });
+      const amount = body.amountPaise ?? remaining;
+      if (amount <= 0 || amount > remaining) throw new HttpError(422, "Requested refund exceeds the remaining refundable amount", "REFUND_AMOUNT_INVALID", { ...customerRefundRejectedBeforeCreateOutcome(), remainingPaise: remaining });
+      const requestFingerprint = buildCustomerRefundRequestFingerprint({
+        customerId: String(customer._id), orderId: String(liveOrder._id), amountPaise: amount, requestType, reason,
+      });
+      const reserveFilter: any = { _id: livePayment._id };
+      if (reserved === 0) reserveFilter.$or = [{ refundReservedPaise: 0 }, { refundReservedPaise: { $exists: false } }];
+      else reserveFilter.refundReservedPaise = reserved;
+      const reserve = await Payment.updateOne(reserveFilter, { $inc: { refundReservedPaise: amount } }, { session });
+      if (reserve.modifiedCount !== 1) throw new HttpError(409, "Refund balance changed; refresh the order and correct the requested amount", "REFUND_BALANCE_CHANGED", customerRefundRejectedBeforeCreateOutcome());
+      const [created] = await Refund.create([{
+        orderId: liveOrder._id, paymentId: livePayment._id, customerId: customer._id,
+        amountPaise: amount, reason, idempotencyKey: body.idempotencyKey, status: "REQUESTED",
+        refundMethod: "MANUAL_RESTAURANT", requestType, requestFingerprint,
+      }], { session });
+      if (!created) throw new HttpError(500, "Refund request could not be created", "REFUND_CREATE_FAILED");
+      await holdIncentivesForRefund(liveOrder._id, created._id, session);
+      return { refund: created, reused: false };
+    });
+  } catch (error: any) {
+    // The unique Refund.idempotencyKey index arbitrates concurrent identical submissions.
+    // If another transaction won, return its record only after verifying the full request fingerprint.
+    if (error?.code !== 11000) throw error;
+    const prior = await Refund.findOne({ idempotencyKey: body.idempotencyKey });
+    if (!prior) throw error;
+    result = resultForReplay(prior);
+  }
+
+  const refund: any = result.refund;
+  ok(res, {
+    _id: String(refund._id), amountPaise: Number(refund.amountPaise), reason: refund.reason,
+    status: refund.status, refundMethod: refund.refundMethod ?? null, createdAt: refund.createdAt,
+    reused: result.reused,
+  }, result.reused ? 200 : 201);
 }));
 
 router.post("/admin/refunds/:refundId/review", authenticate, asyncHandler(async (req, res) => {
@@ -194,12 +258,13 @@ router.post("/admin/refunds/:refundId/review", authenticate, asyncHandler(async 
         { $inc: { refundReservedPaise: -claimed.amountPaise } }, { session },
       );
       if (released.modifiedCount !== 1) throw new HttpError(409, "Refund request reservation is inconsistent", "REFUND_RESERVATION_MISMATCH");
+      await resolveIncentivesForRefund(claimed.orderId, claimed._id, "REJECTED_OR_FAILED", session);
     }
     // APPROVED is only permission for the owner to resolve the request manually.
     // Keep its balance reserved so an independently initiated Razorpay Dashboard
     // refund can be reconciled. Approval itself never changes Payment.status.
     return claimed;
   });
-  ok(res, { refund: reviewed, gatewayRefundInitiated: false, paymentStateChanged: false, instruction: "No gateway refund was initiated. Record REFUNDED only after an independently verified gateway refund event." });
+  ok(res, { refund: reviewed, gatewayRefundInitiated: false, paymentStateChanged: false, instruction: "No gateway refund was initiated. An eligible Restaurant may record REFUNDED only after the customer confirms receipt of an external manual transfer; gateway refunds are reconciled only from verified provider events." });
 }));
 export default router;

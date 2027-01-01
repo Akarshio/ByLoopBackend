@@ -17,15 +17,17 @@ function selectCartSlab(slabs: CartSlab[], cartPaise: number): CartSlab {
   return slab;
 }
 
-export async function getActivePricing(now = new Date()) {
-  const config = await PricingConfiguration.findOne({ active: true, effectiveFrom: { $lte: now }, $or: [{ effectiveTo: null }, { effectiveTo: { $gt: now } }] }).sort({ effectiveFrom: -1, version: -1 });
+export async function getActivePricing(now = new Date(), session?: any) {
+  let query = PricingConfiguration.findOne({ active: true, effectiveFrom: { $lte: now }, $or: [{ effectiveTo: null }, { effectiveTo: { $gt: now } }] }).sort({ effectiveFrom: -1, version: -1 });
+  if (session) query = query.session(session);
+  const config = await query;
   if (!config) throw new HttpError(503, "Admin has not configured active pricing rules", "PRICING_NOT_CONFIGURED");
   return config;
 }
 
-export async function quoteFoodPricing(distanceKm: number, cartSubtotalPaise: number) {
-  const config = await getActivePricing();
-  const radius = Math.min(7, Number(config.maxDeliveryRadiusKm));
+export async function quoteFoodPricing(distanceKm: number, cartSubtotalPaise: number, options: { pricingConfig?: any; maxDeliveryRadiusKm?: number } = {}) {
+  const config = options.pricingConfig ?? await getActivePricing();
+  const radius = Number(options.maxDeliveryRadiusKm ?? Math.min(env.maxFoodDeliveryRadiusKm, Number(config.maxDeliveryRadiusKm)));
   if (!Number.isFinite(distanceKm) || distanceKm < 0 || distanceKm > radius) throw new HttpError(422, "This restaurant is outside the delivery range", "OUT_OF_RANGE", { distanceKm, maxDeliveryRadiusKm: radius });
   const parcelSlab = selectSlab(config.parcelFareSlabs as unknown as Slab[], distanceKm, "Base parcel fare");
   const distanceSlab = selectSlab(config.customerDeliveryDistanceSlabs as unknown as Slab[], distanceKm, "Customer delivery charge");

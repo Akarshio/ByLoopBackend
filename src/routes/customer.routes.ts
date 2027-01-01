@@ -2,13 +2,16 @@ import { Router } from "express";
 import { z } from "zod";
 import { authenticate, authorize } from "../middleware/auth.js";
 import { requireCustomer } from "../middleware/principal.js";
-import { asyncHandler, ok, routeParam } from "../lib/http.js";
+import { asyncHandler, createRequestAbortSignal, ok, routeParam } from "../lib/http.js";
 import { HttpError } from "../lib/errors.js";
-import { validateCoordinate, haversineKm } from "../lib/distance.js";
-import { CustomerAddress, Restaurant, RestaurantOutlet, MenuCategory, MenuItem } from "../models/index.js";
+import { validateCoordinate } from "../lib/distance.js";
+import { CustomerAddress, Restaurant, RestaurantOutlet, MenuCategory, MenuItem, ServiceabilitySettings } from "../models/index.js";
 import { env } from "../config/env.js";
 import { getActivePricing } from "../services/pricing.service.js";
+import { getEffectiveRangeUnlockConfiguration } from "../services/rangeUnlock.service.js";
+import { mapServiceabilityOutletRanges } from "../services/foodDeliveryRange.service.js";
 import { redisService } from "../services/redis.service.js";
+import { buildRestaurantRankedListing } from "../services/restaurantRanking.service.js";
 
 const router = Router();
 router.use(authenticate);
@@ -61,7 +64,7 @@ router.delete("/customer/addresses/:id", authorize("CUSTOMER"), asyncHandler(asy
 
 async function getCachedRestaurantSource() {
   return redisService.cacheAside("restaurant-catalogue:source:v1", 60, async () => {
-    const outlets = await RestaurantOutlet.find({ active: true, deliveryEnabled: true })
+    const outlets = await RestaurantOutlet.find({ deliveryEnabled: true })
       .select("_id restaurantId name address latitude longitude maxDeliveryRadiusKm supportPhone whatsappNumber isPureVeg active acceptingOrders")
       .lean();
     const restaurantIds = [...new Set(outlets.map((outlet) => String(outlet.restaurantId)))];
@@ -73,47 +76,66 @@ async function getCachedRestaurantSource() {
 }
 
 router.get("/customer/location/serviceability", asyncHandler(async (req, res) => {
-  const latitude = Number(req.query.latitude); const longitude = Number(req.query.longitude);
-  const customerLocation = validateCoordinate({ latitude, longitude }, "customer coordinates");
-  // Only reusable restaurant/outlet source documents are cached. Location,
-  // distance, pricing and radius checks are recalculated for every request.
-  const [{ outlets, restaurants }, pricing] = await Promise.all([
-    getCachedRestaurantSource(),
-    getActivePricing().catch(() => null),
-  ]);
-  const radiusCap = Math.min(env.maxFoodDeliveryRadiusKm, Number(pricing?.maxDeliveryRadiusKm ?? 7));
-  const nameById = new Map(restaurants.map((restaurant: any) => [String(restaurant._id), restaurant.name]));
-  const data = outlets.map((outlet: any) => {
-    const distanceKm = haversineKm(customerLocation, { latitude: outlet.latitude, longitude: outlet.longitude });
-    const maxRadius = Math.min(radiusCap, Number(outlet.maxDeliveryRadiusKm ?? 7), 7);
-    return { restaurantId: String(outlet.restaurantId), outletId: String(outlet._id), restaurantName: nameById.get(String(outlet.restaurantId)) ?? "Restaurant", outletName: outlet.name, address: outlet.address, latitude: outlet.latitude, longitude: outlet.longitude, distanceKm: Number(distanceKm.toFixed(3)), maxDeliveryRadiusKm: maxRadius, status: distanceKm <= maxRadius ? "SERVICEABLE" : "OUT_OF_RANGE", serviceable: distanceKm <= maxRadius, supportPhone: outlet.supportPhone, whatsappNumber: outlet.whatsappNumber };
-  }).sort((a: any, b: any) => a.distanceKm - b.distanceKm);
-  ok(res, { maxDeliveryRadiusKm: radiusCap, count: data.length, data });
+  const requestScope = createRequestAbortSignal(req, res);
+  try {
+    const latitude = Number(req.query.latitude); const longitude = Number(req.query.longitude);
+    const customerLocation = validateCoordinate({ latitude, longitude }, "customer coordinates");
+    // Only reusable restaurant/outlet source documents are cached. Location,
+    // distance, pricing and radius checks are recalculated for every request.
+    const [{ outlets, restaurants }, pricing, serviceability, rangeConfig] = await Promise.all([
+      getCachedRestaurantSource(),
+      getActivePricing(),
+      ServiceabilitySettings.findOne({ active: true }).sort({ version: -1 }).lean(),
+      getEffectiveRangeUnlockConfiguration(),
+    ]);
+    const platformRadiusLimits = [env.maxFoodDeliveryRadiusKm, Number(pricing.maxDeliveryRadiusKm)];
+    if (serviceability?.maxDeliveryRadiusKm != null) platformRadiusLimits.push(Number(serviceability.maxDeliveryRadiusKm));
+    const radiusCap = Math.min(...platformRadiusLimits);
+    const nameById = new Map(restaurants.map((restaurant: any) => [String(restaurant._id), restaurant.name]));
+    const unlockConfig = { enabled: Boolean(rangeConfig.enabled), feePaise: Number(rangeConfig.feePaise ?? 1000), extendedMaxRadiusKm: rangeConfig.extendedMaxRadiusKm == null ? null : Number(rangeConfig.extendedMaxRadiusKm) };
+    // Bounded workers preserve the complete outlet set and stable distance sorting.
+    // They share the process-wide provider semaphore used by restaurant discovery.
+    const evaluated = await mapServiceabilityOutletRanges({ outlets, destination: customerLocation, pricing, serviceabilityMaxRadiusKm: serviceability?.maxDeliveryRadiusKm ?? null, unlockConfig, signal: requestScope.signal });
+    const data = evaluated.map(({ outlet, range }) => ({ restaurantId: String(outlet.restaurantId), outletId: String(outlet._id), restaurantName: nameById.get(String(outlet.restaurantId)) ?? "Restaurant", outletName: outlet.name, address: outlet.address, latitude: outlet.latitude, longitude: outlet.longitude, distanceKm: range.distanceKm == null ? null : Number(range.distanceKm.toFixed(3)), distanceMeters: range.distanceMeters ?? null, maxDeliveryRadiusKm: range.normalMaxRadiusKm, extendedMaxDeliveryRadiusKm: range.extendedMaxRadiusKm, rangeUnlockFeePaise: range.feePaise, rangeUnlockEligible: range.eligibleForUnlock, status: range.status, serviceable: !range.blocked, supportPhone: outlet.supportPhone, whatsappNumber: outlet.whatsappNumber }));
+    data.sort((a: any, b: any) => (a.distanceKm ?? Number.MAX_SAFE_INTEGER) - (b.distanceKm ?? Number.MAX_SAFE_INTEGER));
+    if (!requestScope.signal.aborted) ok(res, { maxDeliveryRadiusKm: radiusCap, count: data.length, data });
+  } finally {
+    requestScope.dispose();
+  }
 }));
 
 router.get("/restaurants", asyncHandler(async (req, res) => {
-  const lat = Number(req.query.latitude); const lng = Number(req.query.longitude);
-  const hasLocation = Number.isFinite(lat) && Number.isFinite(lng);
-  const [{ outlets, restaurants }, categoryRows, pricing] = await Promise.all([
-    getCachedRestaurantSource(),
-    redisService.cacheAside("restaurant-catalogue:categories:v1", 60, async () => {
-      const source = await getCachedRestaurantSource();
-      return MenuCategory.find({ outletId: { $in: source.outlets.map((outlet: any) => outlet._id) }, active: true }).select("outletId name sortOrder").sort({ sortOrder: 1 }).lean();
-    }),
-    getActivePricing().catch(() => null),
-  ]);
-  const byId = new Map(restaurants.map((restaurant: any) => [String(restaurant._id), restaurant]));
-  const categoriesByOutlet = new Map<string, string[]>();
-  for (const category of categoryRows as any[]) { const key = String(category.outletId); categoriesByOutlet.set(key, [...(categoriesByOutlet.get(key) ?? []), category.name]); }
-  const maxRadius = Math.min(7, env.maxFoodDeliveryRadiusKm, Number(pricing?.maxDeliveryRadiusKm ?? 7));
-  const data = outlets.map((outlet: any) => {
-    const restaurant: any = byId.get(String(outlet.restaurantId));
-    // Customer-specific coordinates are never cached.
-    const distanceKm = hasLocation ? haversineKm({ latitude: lat, longitude: lng }, { latitude: outlet.latitude, longitude: outlet.longitude }) : null;
-    const radius = Math.min(maxRadius, Number(outlet.maxDeliveryRadiusKm ?? 7));
-    return { id: String(restaurant?._id), restaurantId: String(restaurant?._id), outletId: String(outlet._id), name: restaurant?.name, cuisine: restaurant?.cuisine ?? "", rating: restaurant?.rating ?? null, outletName: outlet.name, address: outlet.address, supportPhone: outlet.supportPhone ?? restaurant?.supportPhone, whatsappNumber: outlet.whatsappNumber ?? restaurant?.whatsappNumber, isPureVeg: Boolean(outlet.isPureVeg), categories: categoriesByOutlet.get(String(outlet._id)) ?? [], distanceKm: distanceKm == null ? null : Number(distanceKm.toFixed(2)), maxDeliveryRadiusKm: radius, serviceability: distanceKm == null ? "CHECK_REQUIRED" : distanceKm <= radius ? "SERVICEABLE" : "OUT_OF_RANGE", active: Boolean(outlet.active && outlet.acceptingOrders) };
-  }).sort((a: any, b: any) => (a.distanceKm ?? Number.MAX_SAFE_INTEGER) - (b.distanceKm ?? Number.MAX_SAFE_INTEGER));
-  ok(res, { count: data.length, data });
+  const requestScope = createRequestAbortSignal(req, res);
+  try {
+    const lat = req.query.latitude === undefined ? NaN : Number(req.query.latitude);
+    const lng = req.query.longitude === undefined ? NaN : Number(req.query.longitude);
+    const hasLocation = Number.isFinite(lat) && Number.isFinite(lng);
+    if (hasLocation) validateCoordinate({ latitude: lat, longitude: lng }, "customer coordinates");
+    const [{ outlets, restaurants }, categoryRows, pricing, serviceability, rangeConfig] = await Promise.all([
+      getCachedRestaurantSource(),
+      redisService.cacheAside("restaurant-catalogue:categories:v1", 60, async () => {
+        const source = await getCachedRestaurantSource();
+        return MenuCategory.find({ outletId: { $in: source.outlets.map((outlet: any) => outlet._id) }, active: true }).select("outletId name sortOrder").sort({ sortOrder: 1 }).lean();
+      }),
+      getActivePricing(),
+      ServiceabilitySettings.findOne({ active: true }).sort({ version: -1 }).lean(),
+      getEffectiveRangeUnlockConfiguration(),
+    ]);
+    const page = Math.max(1, Math.trunc(Number(req.query.page ?? 1) || 1));
+    const limit = Math.max(1, Math.min(100, Math.trunc(Number(req.query.limit ?? 20) || 20)));
+    const listing = await buildRestaurantRankedListing({
+      outlets, restaurants, categories: categoryRows, destination: hasLocation ? { latitude: lat, longitude: lng } : null,
+      pricing, serviceability, rangeConfig,
+      query: typeof req.query.q === "string" ? req.query.q : undefined,
+      category: typeof req.query.category === "string" && req.query.category !== "All" ? req.query.category : undefined,
+      vegOnly: req.query.vegOnly === "true" || req.query.vegOnly === "1",
+      serviceableOnly: req.query.serviceableOnly === "true" || req.query.serviceableOnly === "1",
+      page, limit, signal: requestScope.signal,
+    });
+    if (!requestScope.signal.aborted) ok(res, listing);
+  } finally {
+    requestScope.dispose();
+  }
 }));
 router.get("/menu/categories", asyncHandler(async (_req, res) => {
   const categories = await redisService.cacheAside("menu:categories:global:v1", 300, async () => MenuCategory.aggregate([

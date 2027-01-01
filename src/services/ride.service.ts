@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import mongoose from "mongoose";
 import {
   Captain,
+  CaptainSuspension,
   CaptainRideEarning,
   DurableJob,
   RideBooking,
@@ -15,16 +16,23 @@ import { validateCoordinate, haversineKm } from "../lib/distance.js";
 import { inTransaction } from "../lib/transaction.js";
 import { quoteRideFare } from "./pricing.service.js";
 import { estimateRideRoute } from "./rideRouting.service.js";
-import { hashOtp, safeEqualHex, secureCode } from "../lib/crypto.js";
+import { hashOtp, safeEqualHex, secureCode, encryptSensitive, decryptSensitive } from "../lib/crypto.js";
+import { buildPickupWaitingCancelPatch, calculatePickupWaitingCharge, getPickupWaitingState, PICKUP_WAITING_FREE_GRACE_MS, PICKUP_WAITING_RATE_PAISE_PER_STARTED_MINUTE } from "../lib/pickupWaitingChargePolicy.js";
+import { getRidePinDisclosureStage } from "../lib/arrivalPinDisclosurePolicy.js";
 import { env } from "../config/env.js";
 import { signRideQuote, verifyRideQuote } from "../lib/rideQuoteSignature.js";
 import { ACTIVE_RIDE_STATUSES, TERMINAL_RIDE_STATUSES } from "../lib/ridePolicy.js";
 import { calculateValidatedGpsSegment } from "../lib/rideGps.js";
 import { calculateRideSearchExpiryAt } from "../lib/rideExpiryPolicy.js";
 import { assessFinalGpsSample, isSameGpsSamplePayload } from "../lib/rideCompletionPolicy.js";
+import { syncCaptainGeoMembership, syncCaptainGeoMembershipFromLiveLocation } from "./captain-geo-membership.service.js";
+import { decideCaptainLocationCheckpoint, recordCaptainLocationCheckpoint, recordCaptainLocationAuthSnapshotRead, recordCaptainLocationEligibleGeoUpsertAttempt, recordCaptainLocationRequestLatency, recordCaptainLocationUpdateReceived, recordCaptainLocationUpdateValidated } from "./captain-location-checkpoint-policy.js";
+import { persistCaptainLocationCheckpoint } from "./captain-location-checkpoint-write.js";
+import { releaseCaptainDispatchReservation, cancelCaptainDispatchOffersForJob } from "./captain-dispatch-v2.service.js";
+import { sanitizeDispatchHeadingMetadata } from "./captain-vehicle-direction-policy.js";
 
 const bookingNumber = () => `BR-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
-const CUSTOMER_SAFE_RIDE_FIELDS = "_id bookingNumber status pickup destination distanceKm estimatedFarePaise finalFarePaise paymentMethod paymentStatus paymentCollectionTiming captainId assignedCaptainPaymentDestination fareStatus fareReviewReason actualDistanceKm distanceSource completionGpsStatus completionGpsCheckedAt completionGpsDestinationDistanceMeters completionGpsFinalSampleAcknowledged completionGpsReviewOverride pricingVersion cancellation createdAt updatedAt assignedAt startedAt completedAt";
+const CUSTOMER_SAFE_RIDE_FIELDS = "_id bookingNumber status pickup destination distanceKm estimatedFarePaise finalFarePaise paymentMethod paymentStatus paymentCollectionTiming captainId assignedCaptainPaymentDestination fareStatus fareReviewReason actualDistanceKm distanceSource completionGpsStatus completionGpsCheckedAt completionGpsDestinationDistanceMeters completionGpsFinalSampleAcknowledged completionGpsReviewOverride pricingVersion cancellation createdAt updatedAt assignedAt startedAt completedAt pickupArrivalPinVerifiedAt pickupWaitingStartedAt pickupWaitingStoppedAt pickupWaitingElapsedSeconds pickupWaitingChargeableMinutes pickupWaitingChargePaise pickupWaitingStatus";
 const CUSTOMER_SAFE_RIDE_KEYS = CUSTOMER_SAFE_RIDE_FIELDS.split(/\s+/);
 
 export function customerRidePayload(ride: any) {
@@ -32,13 +40,22 @@ export function customerRidePayload(ride: any) {
   const source = typeof ride.toObject === "function" ? ride.toObject() : ride;
   const safe: Record<string, unknown> = {};
   for (const key of CUSTOMER_SAFE_RIDE_KEYS) if (source[key] !== undefined) safe[key] = source[key];
+  // PINs are disclosed one stage at a time; no stale PIN survives a state change.
+  const pinStage = getRidePinDisclosureStage({ status: String(source.status ?? ""), pickupArrivalPinVerifiedAt: source.pickupArrivalPinVerifiedAt, rideStartPinVerifiedAt: source.pickupCodeVerifiedAt });
+  if (pinStage === "PICKUP_ARRIVAL" && source.pickupArrivalPinEncrypted) safe.pickupArrivalPin = decryptSensitive(source.pickupArrivalPinEncrypted);
+  if (pinStage === "RIDE_START" && source.pickupCodeEncrypted) safe.rideStartPin = decryptSensitive(source.pickupCodeEncrypted);
+  if (source.pickupWaitingStartedAt || source.pickupWaitingStatus) {
+    safe.pickupWaiting = getPickupWaitingState(source.pickupWaitingStartedAt, source.pickupWaitingStoppedAt, new Date(), String(source.pickupWaitingStatus ?? "NOT_STARTED"));
+    safe.pickupWaitingRatePaisePerStartedMinute = PICKUP_WAITING_RATE_PAISE_PER_STARTED_MINUTE;
+    safe.pickupWaitingFreeGraceSeconds = PICKUP_WAITING_FREE_GRACE_MS / 1000;
+  }
   return safe;
 }
 
 function captainRidePayload(ride: any) {
   if (!ride) return null;
   const source = typeof ride.toObject === "function" ? ride.toObject() : { ...ride };
-  for (const key of ["pickupCodeHash", "pickupCodeAttempts", "activeCustomerKey", "gpsDistanceMeters", "gpsSampleCount", "gpsLastSampleAt", "gpsLastServerReceivedAt", "gpsLastLatitude", "gpsLastLongitude", "gpsLastAccuracyM", "gpsHasGap", "fareSnapshot", "offeredCaptainIds", "declinedCaptainIds"]) delete source[key];
+  for (const key of ["pickupCodeHash", "pickupCodeEncrypted", "pickupCodeAttempts", "pickupArrivalPinHash", "pickupArrivalPinEncrypted", "pickupArrivalPinAttempts", "activeCustomerKey", "gpsDistanceMeters", "gpsSampleCount", "gpsLastSampleAt", "gpsLastServerReceivedAt", "gpsLastLatitude", "gpsLastLongitude", "gpsLastAccuracyM", "gpsHasGap", "fareSnapshot", "offeredCaptainIds", "declinedCaptainIds"]) delete source[key];
   return source;
 }
 
@@ -122,10 +139,10 @@ export async function createRideQuote(input: {
 
 export async function getActiveCustomerRide(customerId: string) {
   const ride = await RideBooking.findOne({ customerId, activeCustomerKey: customerId, status: { $in: [...ACTIVE_RIDE_STATUSES] } })
-    .select(CUSTOMER_SAFE_RIDE_FIELDS)
+    .select(`${CUSTOMER_SAFE_RIDE_FIELDS} +pickupArrivalPinEncrypted +pickupCodeEncrypted`)
     .sort({ createdAt: -1 })
     .lean();
-  return ride ?? null;
+  return ride ? customerRidePayload(ride) : null;
 }
 
 export async function createRide(input: {
@@ -141,13 +158,15 @@ export async function createRide(input: {
   }
   if (!input.quoteId || input.quoteId.length > 100) throw new HttpError(400, "A valid quoteId is required", "RIDE_QUOTE_REQUIRED");
 
-  const existing = await RideBooking.findOne({ customerId: input.customerId, idempotencyKey: input.idempotencyKey });
+  const existing = await RideBooking.findOne({ customerId: input.customerId, idempotencyKey: input.idempotencyKey }).select(`+pickupArrivalPinEncrypted +pickupCodeEncrypted`);
   if (existing) return { ride: customerRidePayload(existing), payment: existing._id ? await RidePayment.findOne({ rideId: existing._id }) : null, pickupCode: null, reused: true };
 
   const pickup = validateCoordinate(input.pickup, "pickup");
   const destination = validateCoordinate(input.destination, "destination");
   const pickupCode = secureCode();
   const pickupCodeHash = hashOtp(input.customerId, "RIDE_PICKUP", pickupCode);
+  const pickupArrivalPin = secureCode();
+  const pickupArrivalPinHash = hashOtp(input.customerId, "RIDE_PICKUP_ARRIVAL", pickupArrivalPin);
   let rideId: string;
 
   try {
@@ -184,7 +203,10 @@ export async function createRide(input: {
         destination: { ...input.destination, location: { type: "Point", coordinates: [destination.longitude, destination.latitude] } },
         distanceKm: Number(snapshot.estimatedDistanceKm), estimatedFarePaise: Number(snapshot.estimatedFarePaise),
         paymentMethod: input.paymentMethod, paymentStatus: "PAYMENT_PENDING", paymentCollectionTiming: "COMPLETION",
-        pickupCodeHash, status: "SEARCHING_CAPTAIN", idempotencyKey: input.idempotencyKey,
+        pickupCodeHash, pickupCodeEncrypted: encryptSensitive(pickupCode),
+        pickupArrivalPinHash, pickupArrivalPinEncrypted: encryptSensitive(pickupArrivalPin), pickupArrivalPinAttempts: 0,
+        pickupWaitingStatus: "NOT_STARTED", pickupWaitingChargePaise: 0,
+        status: "SEARCHING_CAPTAIN", idempotencyKey: input.idempotencyKey,
         pricingVersion: Number(snapshot.pricingVersion), fareSnapshot: snapshot.pricingSnapshot,
         fareStatus: "ESTIMATED", distanceSource: String(snapshot.distanceSource), activeCustomerKey: input.customerId,
       }], { session });
@@ -193,7 +215,7 @@ export async function createRide(input: {
   } catch (error: any) {
     if (error instanceof HttpError) throw error;
     if (error?.code !== 11000) throw error;
-    const winner = await RideBooking.findOne({ customerId: input.customerId, idempotencyKey: input.idempotencyKey });
+    const winner = await RideBooking.findOne({ customerId: input.customerId, idempotencyKey: input.idempotencyKey }).select("+pickupArrivalPinEncrypted +pickupCodeEncrypted");
     if (winner) return { ride: customerRidePayload(winner), payment: await RidePayment.findOne({ rideId: winner._id }), pickupCode: null, reused: true };
     const active = await RideBooking.findOne({ customerId: input.customerId, activeCustomerKey: input.customerId }).select(CUSTOMER_SAFE_RIDE_FIELDS).lean();
     if (active) throw activeRideError(active);
@@ -202,7 +224,7 @@ export async function createRide(input: {
     throw error;
   }
 
-  const ride = await RideBooking.findById(rideId);
+  const ride = await RideBooking.findById(rideId).select("+pickupArrivalPinEncrypted +pickupCodeEncrypted");
   if (!ride) throw new HttpError(500, "Ride booking was not created", "RIDE_CREATION_FAILED");
   if (ride.status === "SEARCHING_CAPTAIN") {
     await DurableJob.updateOne(
@@ -217,7 +239,8 @@ export async function createRide(input: {
       { upsert: true },
     );
   }
-  return { ride: customerRidePayload(ride), payment: await RidePayment.findOne({ rideId: ride._id }), pickupCode, reused: false };
+  // The arrival PIN is customer-facing; the ride-start PIN remains hidden until arrival verification.
+  return { ride: customerRidePayload(ride), payment: await RidePayment.findOne({ rideId: ride._id }), pickupCode: null, reused: false };
 }
 
 export async function transitionRide(rideId: string, allowed: string[], status: string, changes: Record<string, unknown> = {}) {
@@ -229,43 +252,246 @@ export async function transitionRide(rideId: string, allowed: string[], status: 
   return captainRidePayload(ride);
 }
 
+export async function verifyRidePickupArrivalPin(rideId: string, captainId: string, suppliedPin: string) {
+  if (!/^\d{4}$/.test(suppliedPin)) throw new HttpError(400, "Pickup arrival PIN must be four digits", "INVALID_RIDE_PICKUP_ARRIVAL_PIN");
+  const snapshot = await RideBooking.findOne({ _id: rideId, captainId, status: "CAPTAIN_ARRIVING" })
+    .select("+pickupArrivalPinHash pickupArrivalPinAttempts pickupArrivalPinVerifiedAt customerId pickupWaitingStartedAt");
+  if (!snapshot) throw new HttpError(409, "Ride is not ready for pickup arrival verification", "INVALID_RIDE_TRANSITION");
+  if (snapshot.pickupArrivalPinVerifiedAt || snapshot.pickupWaitingStartedAt) throw new HttpError(409, "Pickup arrival PIN has already been used", "RIDE_PICKUP_ARRIVAL_PIN_ALREADY_USED");
+  if (!snapshot.pickupArrivalPinHash) throw new HttpError(409, "Pickup arrival PIN is unavailable", "RIDE_PICKUP_ARRIVAL_PIN_UNAVAILABLE");
+  if (Number(snapshot.pickupArrivalPinAttempts ?? 0) >= 5) throw new HttpError(429, "Too many pickup arrival PIN attempts", "RIDE_PICKUP_ARRIVAL_PIN_ATTEMPTS_EXCEEDED");
+  const suppliedHash = hashOtp(String(snapshot.customerId), "RIDE_PICKUP_ARRIVAL", suppliedPin);
+  if (!safeEqualHex(snapshot.pickupArrivalPinHash, suppliedHash)) {
+    const attempt = await RideBooking.updateOne({ _id: snapshot._id, captainId, status: "CAPTAIN_ARRIVING", pickupArrivalPinVerifiedAt: null, pickupArrivalPinAttempts: { $lt: 5 } }, { $inc: { pickupArrivalPinAttempts: 1 } });
+    if (attempt.modifiedCount !== 1) throw new HttpError(429, "Too many pickup arrival PIN attempts", "RIDE_PICKUP_ARRIVAL_PIN_ATTEMPTS_EXCEEDED");
+    throw new HttpError(400, "Pickup arrival PIN is incorrect", "RIDE_PICKUP_ARRIVAL_PIN_INVALID");
+  }
+  return inTransaction(async (session) => {
+    const ride = await RideBooking.findOne({ _id: snapshot._id, captainId, status: "CAPTAIN_ARRIVING", pickupArrivalPinVerifiedAt: null, pickupWaitingStartedAt: null, pickupArrivalPinAttempts: { $lt: 5 } })
+      .select("+pickupArrivalPinHash").session(session);
+    if (!ride || !safeEqualHex(String(ride.pickupArrivalPinHash ?? ""), suppliedHash)) throw new HttpError(409, "Pickup arrival PIN is no longer valid", "RIDE_PICKUP_ARRIVAL_PIN_INVALID");
+    const verifiedAt = new Date();
+    ride.status = "CAPTAIN_ARRIVED";
+    ride.pickupArrivalPinVerifiedAt = verifiedAt;
+    ride.pickupWaitingStartedAt = verifiedAt;
+    ride.pickupWaitingStatus = "ACTIVE";
+    await ride.save({ session });
+    return captainRidePayload(ride);
+  });
+}
+
+export async function getRidePickupWaitingSnapshot(rideId: string, captainId?: string, customerId?: string) {
+  const filter: Record<string, unknown> = { _id: rideId };
+  if (captainId) filter.captainId = captainId;
+  if (customerId) filter.customerId = customerId;
+  const ride = await RideBooking.findOne(filter).select("pickupWaitingStartedAt pickupWaitingStoppedAt pickupWaitingElapsedSeconds pickupWaitingChargeableMinutes pickupWaitingChargePaise pickupWaitingStatus status startedAt customerId captainId").lean();
+  if (!ride) throw new HttpError(404, "Ride not found", "RIDE_NOT_FOUND");
+  const waiting = ride.pickupWaitingStatus === "CANCELLED"
+    ? getPickupWaitingState(ride.pickupWaitingStartedAt, ride.pickupWaitingStoppedAt, new Date(), "CANCELLED")
+    : getPickupWaitingState(ride.pickupWaitingStartedAt, ride.pickupWaitingStoppedAt, new Date(), String(ride.pickupWaitingStatus ?? "NOT_STARTED"));
+  return { ...waiting, freeGraceSeconds: PICKUP_WAITING_FREE_GRACE_MS / 1000, chargeRatePaisePerStartedMinute: PICKUP_WAITING_RATE_PAISE_PER_STARTED_MINUTE, final: Boolean(ride.pickupWaitingStoppedAt), rideStartedAt: ride.startedAt ?? null };
+}
+
 export async function startRideWithPickupCode(rideId: string, captainId: string, suppliedCode: string) {
-  const ride = await RideBooking.findOne({ _id: rideId, captainId, status: "CAPTAIN_ARRIVED", pickupCodeVerifiedAt: null });
-  if (!ride) throw new HttpError(409, "Ride cannot be started from its current state", "INVALID_RIDE_TRANSITION");
+  if (!/^\d{4}$/.test(suppliedCode)) throw new HttpError(400, "Ride start PIN must be four digits", "INVALID_PICKUP_CODE");
+  const ride = await RideBooking.findOne({ _id: rideId, captainId, status: "CAPTAIN_ARRIVED", pickupArrivalPinVerifiedAt: { $ne: null }, pickupCodeVerifiedAt: null, pickupWaitingStatus: "ACTIVE" });
+  if (!ride) throw new HttpError(409, "Ride cannot be started before pickup arrival PIN verification", "INVALID_RIDE_TRANSITION");
   if (Number(ride.pickupCodeAttempts ?? 0) >= 5) throw new HttpError(429, "Too many invalid pickup code attempts", "PICKUP_CODE_ATTEMPTS_EXCEEDED");
   const candidate = hashOtp(String(ride.customerId), "RIDE_PICKUP", suppliedCode);
   if (!safeEqualHex(ride.pickupCodeHash, candidate)) {
-    const attempt = await RideBooking.findOneAndUpdate({ _id: ride._id, status: "CAPTAIN_ARRIVED", pickupCodeVerifiedAt: null, pickupCodeAttempts: { $lt: 5 } }, { $inc: { pickupCodeAttempts: 1 } }, { new: true });
+    const attempt = await RideBooking.findOneAndUpdate({ _id: ride._id, status: "CAPTAIN_ARRIVED", pickupArrivalPinVerifiedAt: { $ne: null }, pickupCodeVerifiedAt: null, pickupCodeAttempts: { $lt: 5 } }, { $inc: { pickupCodeAttempts: 1 } }, { new: true });
     if (!attempt) throw new HttpError(429, "Too many invalid pickup code attempts", "PICKUP_CODE_ATTEMPTS_EXCEEDED");
-    throw new HttpError(400, "The four-digit pickup code is incorrect", "INVALID_PICKUP_CODE");
+    throw new HttpError(400, "The four-digit ride-start PIN is incorrect", "INVALID_PICKUP_CODE");
   }
-  const started = await RideBooking.findOneAndUpdate({ _id: ride._id, captainId, status: "CAPTAIN_ARRIVED", pickupCodeVerifiedAt: null, pickupCodeAttempts: { $lt: 5 } }, { $set: { pickupCodeVerifiedAt: new Date(), status: "RIDE_STARTED", startedAt: new Date(), gpsSampleCount: 0, gpsDistanceMeters: 0, gpsHasGap: false, gpsLastSampleAt: null, gpsLastServerReceivedAt: null, gpsLastLatitude: null, gpsLastLongitude: null, gpsLastAccuracyM: null } }, { new: true });
-  if (!started) throw new HttpError(409, "Ride changed while verifying the pickup code. Refresh the job.", "INVALID_RIDE_TRANSITION");
-  return captainRidePayload(started);
+  return inTransaction(async (session) => {
+    const current = await RideBooking.findOne({ _id: ride._id, captainId, status: "CAPTAIN_ARRIVED", pickupArrivalPinVerifiedAt: { $ne: null }, pickupCodeVerifiedAt: null, pickupCodeAttempts: { $lt: 5 }, pickupWaitingStatus: "ACTIVE" }).session(session);
+    if (!current || !safeEqualHex(String(current.pickupCodeHash), candidate) || !current.pickupWaitingStartedAt) throw new HttpError(409, "Ride changed while verifying the ride-start PIN", "INVALID_RIDE_TRANSITION");
+    const startedAt = new Date();
+    const waiting = calculatePickupWaitingCharge(current.pickupWaitingStartedAt, startedAt);
+    current.pickupCodeVerifiedAt = startedAt;
+    current.status = "RIDE_STARTED";
+    current.startedAt = startedAt;
+    current.pickupWaitingStoppedAt = startedAt;
+    current.pickupWaitingElapsedSeconds = waiting.elapsedSeconds;
+    current.pickupWaitingChargeableMinutes = waiting.chargeableMinutes;
+    current.pickupWaitingChargePaise = waiting.waitingChargePaise;
+    current.pickupWaitingStatus = "STOPPED";
+    current.pickupWaitingChargePostedAt = null; // The charge is finalized here; it is posted only after confirmed Customer payment.
+    current.gpsSampleCount = 0; current.gpsDistanceMeters = 0; current.gpsHasGap = false;
+    current.gpsLastSampleAt = null; current.gpsLastServerReceivedAt = null; current.gpsLastLatitude = null;
+    current.gpsLastLongitude = null; current.gpsLastAccuracyM = null;
+    await current.save({ session });
+    return captainRidePayload(current);
+  });
 }
 
 export async function rotateRidePickupCode(rideId: string, customerId: string) {
-  const current = await RideBooking.findOne({ _id: rideId, customerId, status: { $in: ["SEARCHING_CAPTAIN", "CAPTAIN_ACCEPTED", "CAPTAIN_ARRIVING", "CAPTAIN_ARRIVED"] }, pickupCodeVerifiedAt: null });
-  if (!current) throw new HttpError(409, "This ride is not eligible for pickup PIN regeneration", "PICKUP_PIN_UNAVAILABLE");
+  const current = await RideBooking.findOne({ _id: rideId, customerId, status: "CAPTAIN_ARRIVED", pickupArrivalPinVerifiedAt: { $ne: null }, pickupCodeVerifiedAt: null });
+  if (!current) throw new HttpError(409, "Ride-start PIN is available only after pickup arrival verification", "PICKUP_PIN_UNAVAILABLE");
   if (Number(current.pickupCodeRotationCount ?? 0) >= 5) throw new HttpError(429, "Pickup PIN regeneration limit reached", "PICKUP_PIN_ROTATION_LIMIT");
   const now = new Date();
   const last = current.pickupCodeRotatedAt?.getTime?.() ?? 0;
   if (last && now.getTime() - last < 30_000) throw new HttpError(429, "Please wait before regenerating the pickup PIN", "PICKUP_PIN_COOLDOWN", { retryAfterSeconds: Math.ceil((30_000 - (now.getTime() - last)) / 1000) });
   const code = secureCode();
   const updated = await RideBooking.findOneAndUpdate(
-    { _id: current._id, customerId, status: current.status, pickupCodeVerifiedAt: null, pickupCodeRotationCount: Number(current.pickupCodeRotationCount ?? 0), pickupCodeRotatedAt: current.pickupCodeRotatedAt ?? null },
-    { $set: { pickupCodeHash: hashOtp(customerId, "RIDE_PICKUP", code), pickupCodeAttempts: 0, pickupCodeRotatedAt: now }, $inc: { pickupCodeRotationCount: 1 } },
+    { _id: current._id, customerId, status: "CAPTAIN_ARRIVED", pickupArrivalPinVerifiedAt: { $ne: null }, pickupCodeVerifiedAt: null, pickupCodeRotationCount: Number(current.pickupCodeRotationCount ?? 0), pickupCodeRotatedAt: current.pickupCodeRotatedAt ?? null },
+    { $set: { pickupCodeHash: hashOtp(customerId, "RIDE_PICKUP", code), pickupCodeEncrypted: encryptSensitive(code), pickupCodeAttempts: 0, pickupCodeRotatedAt: now }, $inc: { pickupCodeRotationCount: 1 } },
     { new: true },
   );
   if (!updated) throw new HttpError(409, "Ride changed while regenerating pickup PIN", "PICKUP_PIN_ROTATION_CONFLICT");
   return { pickupCode: code, rotatedAt: now.toISOString(), rotationsRemaining: 5 - Number(updated.pickupCodeRotationCount ?? 0) };
 }
 
-export async function updateCaptainLocation(captainId: string, latitude: number, longitude: number) {
+export async function updateCaptainLocation(
+  captainId: string,
+  latitude: number,
+  longitude: number,
+  direction: { headingDegrees?: unknown; speedMps?: unknown; accuracyM?: unknown } = {},
+  captainSnapshot?: any,
+  fixTimestampMs?: number,
+  expectedDispatchEligibilityVersion?: number,
+) {
+  const requestStartedAt = Date.now();
+  recordCaptainLocationUpdateReceived();
   const location = validateCoordinate({ latitude, longitude }, "captain location");
-  const updatedAt = new Date();
-  await Captain.updateOne({ _id: captainId, status: "ACTIVE" }, { $set: { location: { type: "Point", coordinates: [location.longitude, location.latitude] }, locationUpdatedAt: updatedAt } });
-  return { latitude, longitude, updatedAt: updatedAt.toISOString() };
+  const receivedAt = new Date();
+  const receivedAtMs = receivedAt.getTime();
+  if (expectedDispatchEligibilityVersion !== undefined &&
+      (!Number.isInteger(expectedDispatchEligibilityVersion) || expectedDispatchEligibilityVersion < 0 ||
+       Number(captainSnapshot?.dispatchEligibilityVersion ?? 0) !== expectedDispatchEligibilityVersion)) {
+    recordCaptainLocationCheckpoint("SKIP", true, 0);
+    recordCaptainLocationRequestLatency(Date.now() - requestStartedAt);
+    return { accepted: false, stale: true, reason: "CAPTAIN_AVAILABILITY_GENERATION_CHANGED", updatedAt: receivedAt.toISOString(), checkpointed: false, liveIndexed: false };
+  }
+  const normalizedFixTimestampMs = fixTimestampMs === undefined ? null : Number(fixTimestampMs);
+  if (normalizedFixTimestampMs !== null) {
+    if (!Number.isFinite(normalizedFixTimestampMs) || !Number.isInteger(normalizedFixTimestampMs) || normalizedFixTimestampMs <= 0) {
+      throw new HttpError(400, "Location fix timestamp is invalid", "INVALID_LOCATION_FIX_TIMESTAMP");
+    }
+    const fixAgeMs = receivedAtMs - normalizedFixTimestampMs;
+    if (fixAgeMs < -15_000 || fixAgeMs > env.captainLocationMaxFixAgeSeconds * 1000) {
+      throw new HttpError(422, "Location fix is too old or from the future", "STALE_LOCATION_FIX");
+    }
+    const persistedFix = Number(captainSnapshot?.locationFixTimestampMs ?? 0);
+    if (persistedFix > 0 && normalizedFixTimestampMs <= persistedFix) {
+      recordCaptainLocationCheckpoint("SKIP", true, 0);
+      recordCaptainLocationRequestLatency(Date.now() - requestStartedAt);
+      return { accepted: false, stale: true, reason: "OLDER_LOCATION_FIX", updatedAt: receivedAt.toISOString(), checkpointed: false, liveIndexed: false };
+    }
+  }
+
+  const sanitizedDirection = sanitizeDispatchHeadingMetadata(direction, {
+    minimumSpeedMps: env.captainDirectionMinSpeedMps,
+    maximumAccuracyM: env.captainDirectionMaxAccuracyM,
+  });
+  const directionIsUsable = sanitizedDirection !== null;
+  const directionMetadata = {
+    headingDegrees: sanitizedDirection?.headingDegrees ?? null,
+    headingSpeedMps: sanitizedDirection?.headingSpeedMps ?? null,
+    headingAccuracyM: sanitizedDirection?.headingAccuracyM ?? null,
+    headingUpdatedAt: directionIsUsable ? receivedAtMs : null,
+  };
+
+  const reservation = captainSnapshot?.dispatchReservation;
+  const liveReservation = Boolean(reservation?.offerId && reservation.expiresAt && new Date(reservation.expiresAt).getTime() > receivedAtMs);
+  const dispatchEligible = captainSnapshot?.status === "ACTIVE"
+    && captainSnapshot?.isAvailable === true
+    && !captainSnapshot?.activeJobId
+    && !liveReservation;
+
+  let geoResult = { eligible: dispatchEligible, redisAvailable: false, indexed: false, staleUpdate: false };
+  if (captainSnapshot) {
+    const redisStartedAt = Date.now();
+    geoResult = await syncCaptainGeoMembershipFromLiveLocation(captainSnapshot, {
+      latitude: location.latitude,
+      longitude: location.longitude,
+      receivedAt,
+      fixTimestampMs: normalizedFixTimestampMs,
+      direction: directionMetadata,
+    });
+    if (dispatchEligible && env.captainDispatchV2Mode !== "off" && env.upstashRedisEnabled) {
+      recordCaptainLocationEligibleGeoUpsertAttempt(geoResult.redisAvailable && !geoResult.staleUpdate, Date.now() - redisStartedAt, geoResult.staleUpdate);
+    }
+  }
+
+  if (geoResult.staleUpdate) {
+    recordCaptainLocationCheckpoint("SKIP", true, 0);
+    recordCaptainLocationRequestLatency(Date.now() - requestStartedAt);
+    return { accepted: false, stale: true, reason: "OLDER_LOCATION_FIX", updatedAt: receivedAt.toISOString(), checkpointed: false, liveIndexed: false };
+  }
+
+  // Count only requests that passed coordinate, device-fix and Redis ordering validation.
+  recordCaptainLocationUpdateValidated();
+
+  const decision = decideCaptainLocationCheckpoint({
+    mode: env.captainDispatchV2Mode,
+    dispatchEligible: Boolean(captainSnapshot) && dispatchEligible,
+    redisAvailable: geoResult.redisAvailable && geoResult.indexed,
+    nowMs: receivedAtMs,
+    lastCheckpointAtMs: captainSnapshot?.locationUpdatedAt ? new Date(captainSnapshot.locationUpdatedAt).getTime() : null,
+    lastCheckpointLongitude: Array.isArray(captainSnapshot?.location?.coordinates) ? Number(captainSnapshot.location.coordinates[0]) : null,
+    lastCheckpointLatitude: Array.isArray(captainSnapshot?.location?.coordinates) ? Number(captainSnapshot.location.coordinates[1]) : null,
+    longitude: location.longitude,
+    latitude: location.latitude,
+    normalIntervalMs: env.captainLocationMongoCheckpointIntervalSeconds * 1000,
+    outageIntervalMs: env.captainLocationMongoOutageCheckpointIntervalSeconds * 1000,
+    movementThresholdMeters: env.captainLocationMongoCheckpointDistanceMeters,
+  });
+
+  let checkpointed = false;
+  if (decision.shouldPersist) {
+    const checkpointStartedAt = Date.now();
+    let result;
+    try {
+      result = await persistCaptainLocationCheckpoint(Captain, {
+        captainId,
+        receivedAt,
+        longitude: location.longitude,
+        latitude: location.latitude,
+        directionMetadata,
+        fixTimestampMs: normalizedFixTimestampMs,
+        dispatchEligibilityVersion: Number.isFinite(Number(captainSnapshot?.dispatchEligibilityVersion))
+          ? Number(captainSnapshot.dispatchEligibilityVersion) : null,
+      });
+    } catch (error) {
+      recordCaptainLocationCheckpoint(decision.reason, false, Date.now() - checkpointStartedAt);
+      recordCaptainLocationRequestLatency(Date.now() - requestStartedAt);
+      throw new HttpError(503, "Captain location checkpoint is temporarily unavailable", "CAPTAIN_LOCATION_CHECKPOINT_FAILED");
+    }
+    if (result.matchedCount !== 1) {
+      recordCaptainLocationCheckpoint("SKIP", true, Date.now() - checkpointStartedAt);
+      recordCaptainLocationRequestLatency(Date.now() - requestStartedAt);
+      return { accepted: false, stale: true, reason: "NEWER_LOCATION_ALREADY_STORED", updatedAt: receivedAt.toISOString(), checkpointed: false, liveIndexed: geoResult.indexed };
+    }
+    checkpointed = true;
+    recordCaptainLocationCheckpoint(decision.reason, true, Date.now() - checkpointStartedAt);
+  } else {
+    recordCaptainLocationCheckpoint("SKIP", true, 0);
+  }
+
+  // When Redis is down, do not acknowledge a snapshot until a durable fresh
+  // checkpoint has been written. Captain App retains its one latest pending fix
+  // after this non-2xx response and can safely flush it again on recovery.
+  if (env.captainDispatchV2Mode === "active" && dispatchEligible && !geoResult.redisAvailable && !checkpointed) {
+    recordCaptainLocationRequestLatency(Date.now() - requestStartedAt);
+    throw new HttpError(503, "Live location index and durable checkpoint are temporarily unavailable", "CAPTAIN_LOCATION_SYNC_UNAVAILABLE");
+  }
+
+  if (!captainSnapshot && !checkpointed) {
+    recordCaptainLocationRequestLatency(Date.now() - requestStartedAt);
+    throw new HttpError(503, "Captain location could not be synchronized", "CAPTAIN_LOCATION_SYNC_UNAVAILABLE");
+  }
+
+  recordCaptainLocationRequestLatency(Date.now() - requestStartedAt);
+  return {
+    latitude,
+    longitude,
+    updatedAt: receivedAt.toISOString(),
+    directionAvailable: directionIsUsable,
+    liveIndexed: geoResult.indexed,
+    checkpointed,
+    checkpointReason: checkpointed ? decision.reason : "NOT_DUE",
+  };
 }
 
 export async function recordRideGpsSample(input: {
@@ -401,15 +627,37 @@ export async function recordRideGpsSample(input: {
 
 export async function updateCaptainAvailability(captainId: string, available: boolean) {
   if (available) {
-    const captain = await Captain.findOneAndUpdate({ _id: captainId, status: "ACTIVE", activeJobId: null }, { $set: { isAvailable: true } }, { new: true });
-    if (!captain) throw new HttpError(409, "Captain cannot go online while suspended or assigned to an active job", "CAPTAIN_UNAVAILABLE");
+    if (env.captainVehicleCompatibilityMode === "active") {
+      const captainProfile = await Captain.findById(captainId).select("vehicleType").lean();
+      if (captainProfile?.vehicleType !== "BIKE" && captainProfile?.vehicleType !== "SCOOTY") throw new HttpError(409, "Select Bike or Scooty in your vehicle profile before going online", "CAPTAIN_VEHICLE_TYPE_REQUIRED");
+    }
+    if (await CaptainSuspension.exists({ captainId, active: true })) {
+      throw new HttpError(409, "Suspended Captains cannot go online", "CAPTAIN_SUSPENDED");
+    }
+    const now = new Date();
+    const captain = await Captain.findOneAndUpdate({
+      _id: captainId, status: "ACTIVE", activeJobId: null,
+      locationUpdatedAt: { $gte: new Date(now.getTime() - env.captainLocationMaxAgeSeconds * 1000) },
+      $or: [
+        { "dispatchReservation.offerId": null },
+        { "dispatchReservation.offerId": { $exists: false } },
+        { "dispatchReservation.expiresAt": { $lte: now } },
+      ],
+    }, { $set: { isAvailable: true, lastIdleStartedAt: now } }, { new: true });
+    if (!captain) throw new HttpError(409, "Captain needs a fresh location and no active job or offer reservation to go online", "CAPTAIN_UNAVAILABLE");
+    await syncCaptainGeoMembership(captainId).catch(() => undefined);
     return captain;
   }
-  return Captain.findByIdAndUpdate(captainId, { $set: { isAvailable: false } }, { new: true });
+  const captain = await Captain.findByIdAndUpdate(captainId, { $set: { isAvailable: false, lastIdleStartedAt: null } }, { new: true });
+  if (env.captainDispatchV2Mode !== "off") {
+    await releaseCaptainDispatchReservation(captainId, "SYSTEM").catch(() => undefined);
+  }
+  await syncCaptainGeoMembership(captainId).catch(() => undefined);
+  return captain;
 }
 
 export async function completeRide(rideId: string, captainId: string, options: { allowGpsReview?: boolean } = {}) {
-  return inTransaction(async (session) => {
+  const completed = await inTransaction(async (session) => {
     const current = await RideBooking.findOne({ _id: rideId, captainId }).session(session);
     if (current?.status === "RIDE_COMPLETED") return current;
     if (!current || current.status !== "RIDE_STARTED") throw new HttpError(409, "Ride cannot be completed from its current state", "INVALID_RIDE_TRANSITION");
@@ -488,7 +736,7 @@ export async function completeRide(rideId: string, captainId: string, options: {
             : "FRESH_SAMPLE_AWAY_FROM_DESTINATION";
     await current.save({ session });
     await RideBooking.updateOne({ _id: current._id, status: "RIDE_COMPLETED" }, { $unset: { activeCustomerKey: "" } }, { session });
-    await Captain.updateOne({ _id: captainId, activeJobId: current._id }, { $set: { activeJobId: null, isAvailable: true } }, { session });
+    await Captain.updateOne({ _id: captainId, activeJobId: current._id }, { $set: { activeJobId: null, isAvailable: true, lastIdleStartedAt: completedAt } }, { session });
     await DurableJob.updateMany(
       { type: "DISPATCH_CAPTAIN_SEARCH", "payload.jobId": String(current._id), status: { $in: ["PENDING", "PROCESSING"] } },
       { $set: { status: "COMPLETED", leaseUntil: null, lastError: "Ride completed before remaining dispatch retry." } },
@@ -496,6 +744,8 @@ export async function completeRide(rideId: string, captainId: string, options: {
     );
     return current;
   });
+  await syncCaptainGeoMembership(captainId).catch(() => undefined);
+  return completed;
 }
 
 /** Derive the search timeout from configured dispatch offer and retry policies; no new business timeout is invented. */
@@ -509,30 +759,34 @@ export function rideSearchExpiryAt(createdAt: Date): Date {
 }
 
 export async function expireSearchingRide(rideId: string) {
-  return inTransaction(async (session) => {
+  const result = await inTransaction(async (session) => {
     const ride = await RideBooking.findOne({ _id: rideId, status: "SEARCHING_CAPTAIN", captainId: null }).session(session);
-    if (!ride) return { expired: false, skipped: true as const };
+    if (!ride) return { expired: false, skipped: true as const, releasedCaptainIds: [] as string[] };
     const now = new Date();
     if (ride.offerExpiresAt && new Date(ride.offerExpiresAt).getTime() > now.getTime()) {
-      return { expired: false, deferUntil: new Date(ride.offerExpiresAt), skipped: false as const };
+      return { expired: false, deferUntil: new Date(ride.offerExpiresAt), skipped: false as const, releasedCaptainIds: [] as string[] };
     }
     const expiryAt = rideSearchExpiryAt(new Date(ride.createdAt ?? now));
     if (expiryAt.getTime() > now.getTime()) {
-      return { expired: false, deferUntil: expiryAt, skipped: false as const };
+      return { expired: false, deferUntil: expiryAt, skipped: false as const, releasedCaptainIds: [] as string[] };
     }
     const updated = await RideBooking.findOneAndUpdate(
       { _id: ride._id, status: "SEARCHING_CAPTAIN", captainId: null, $or: [{ offerExpiresAt: null }, { offerExpiresAt: { $lte: now } }] },
       { $set: { status: "EXPIRED", offerExpiresAt: null, offeredCaptainIds: [] }, $unset: { activeCustomerKey: "" } },
       { new: true, session },
     );
-    if (!updated) return { expired: false, skipped: true as const };
+    if (!updated) return { expired: false, skipped: true as const, releasedCaptainIds: [] as string[] };
+    const releasedCaptainIds = await cancelCaptainDispatchOffersForJob({ jobId: String(ride._id), jobType: "BIKE_RIDE", actor: "SYSTEM", reasonCategory: "SYSTEM" }, session);
     await DurableJob.updateMany(
       { type: "DISPATCH_CAPTAIN_SEARCH", "payload.jobId": String(ride._id), status: { $in: ["PENDING", "PROCESSING"] } },
       { $set: { status: "COMPLETED", leaseUntil: null, lastError: "Ride expired after configured dispatch search window." } },
       { session },
     );
-    return { expired: true, ride: updated, skipped: false as const };
+    return { expired: true, ride: updated, skipped: false as const, releasedCaptainIds };
   });
+  await Promise.all(result.releasedCaptainIds.map((captainId) => syncCaptainGeoMembership(captainId).catch(() => undefined)));
+  const { releasedCaptainIds: _released, ...publicResult } = result;
+  return publicResult;
 }
 
 export async function markRidePaymentByCustomer(rideId: string, customerId: string) {
@@ -592,9 +846,12 @@ export async function confirmRidePayment(rideId: string, captainId: string) {
     if (rideUpdate.modifiedCount !== 1) throw new HttpError(409, "Ride payment state changed; refresh and retry", "INVALID_PAYMENT_TRANSITION");
     await CaptainRideEarning.updateOne(
       { operationKey: `RIDE_PAID:${rideId}` },
-      { $setOnInsert: { operationKey: `RIDE_PAID:${rideId}`, rideId, captainId, amountPaise: payment.finalFarePaise, method: payment.method, paymentConfirmedAt: now } },
+      { $setOnInsert: { operationKey: `RIDE_PAID:${rideId}`, rideId, captainId, amountPaise: payment.finalFarePaise, pickupWaitingChargePaise: Number(payment.pickupWaitingChargePaise ?? ride.pickupWaitingChargePaise ?? 0), method: payment.method, paymentConfirmedAt: now } },
       { upsert: true, session, setDefaultsOnInsert: true },
     );
+    if (Number(payment.pickupWaitingChargePaise ?? ride.pickupWaitingChargePaise ?? 0) > 0) {
+      await RideBooking.updateOne({ _id: rideId, captainId, pickupWaitingChargePostedAt: null }, { $set: { pickupWaitingChargePostedAt: now } }, { session });
+    }
     return payment;
   });
 }

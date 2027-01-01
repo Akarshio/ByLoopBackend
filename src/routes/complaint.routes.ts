@@ -8,6 +8,8 @@ import { Captain, CaptainIncident, CaptainStrike, CaptainStrikePolicy, CaptainSu
 import { audit } from "../services/audit.service.js";
 import { inTransaction } from "../lib/transaction.js";
 import { isCaptainIncidentEligible } from "../services/policies.js";
+import { syncCaptainGeoMembership } from "../services/captain-geo-membership.service.js";
+import { releaseCaptainDispatchReservation } from "../services/captain-dispatch-v2.service.js";
 
 const router = Router();
 router.post("/complaints/customer", authenticate, authorize("CUSTOMER"), asyncHandler(async (req, res) => {
@@ -52,7 +54,7 @@ router.get("/complaints/customer/:complaintId", authenticate, authorize("CUSTOME
   ok(res, complaint);
 }));
 router.get("/restaurant/complaints", authenticate, authorize("RESTAURANT_OWNER", "RESTAURANT_MANAGER"), asyncHandler(async (req, res) => {
-  const { outlet } = await requireRestaurantOutlet(req);
+  const { outlet } = await requireRestaurantOutlet(req, "viewOrders");
   const status = typeof req.query.status === "string" ? req.query.status : undefined;
   const filter: Record<string, unknown> = { outletId: outlet._id };
   if (status) filter.status = status;
@@ -60,7 +62,7 @@ router.get("/restaurant/complaints", authenticate, authorize("RESTAURANT_OWNER",
 }));
 
 router.post("/restaurant/complaints/:complaintId/respond", authenticate, authorize("RESTAURANT_OWNER", "RESTAURANT_MANAGER"), asyncHandler(async (req, res) => {
-  const { staff, outlet } = await requireRestaurantOutlet(req);
+  const { staff, outlet } = await requireRestaurantOutlet(req, "manageOrders");
   const body = z.object({ response: z.string().trim().min(2).max(2000), status: z.enum(["RESPONDED", "RESOLVED"]).default("RESPONDED") }).parse(req.body);
   const complaint = await Complaint.findOneAndUpdate({ _id: routeParam(req, "complaintId"), outletId: outlet._id }, { $set: { response: body.response, status: body.status, respondedBy: staff._id, respondedAt: new Date() } }, { new: true });
   if (!complaint) throw new HttpError(404, "Complaint not found for this outlet", "COMPLAINT_NOT_FOUND");
@@ -135,7 +137,7 @@ async function applyAutomaticSuspension(captainId: string, category: string, adm
     // Only one concurrent verification can move an ACTIVE Captain to SUSPENDED.
     const captain = await Captain.findOneAndUpdate(
       { _id: captainId, status: "ACTIVE" },
-      { $set: { status: "SUSPENDED", isAvailable: false } },
+      { $set: { status: "SUSPENDED", isAvailable: false, lastIdleStartedAt: null } },
       { new: true, session },
     );
     if (!captain) return;
@@ -146,5 +148,7 @@ async function applyAutomaticSuspension(captainId: string, category: string, adm
       source: "AUTOMATIC", active: true, startedAt: new Date(), endsAt, createdBy: adminId,
     }], { session });
   });
+  await releaseCaptainDispatchReservation(captainId, "SYSTEM").catch(() => undefined);
+  await syncCaptainGeoMembership(captainId).catch(() => undefined);
 }
 export default router;

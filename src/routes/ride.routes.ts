@@ -6,7 +6,10 @@ import { asyncHandler, ok, routeParam } from "../lib/http.js";
 import { HttpError } from "../lib/errors.js";
 import { RideBooking, RidePayment, RidePaymentDispute, Captain } from "../models/index.js";
 import { inTransaction } from "../lib/transaction.js";
-import { createRide, createRideQuote, getActiveCustomerRide, transitionRide, rotateRidePickupCode, markRidePaymentByCustomer, createRidePaymentDispute, changeRidePaymentMethod, customerRidePayload } from "../services/ride.service.js";
+import { syncCaptainGeoMembership } from "../services/captain-geo-membership.service.js";
+import { cancelCaptainDispatchOffersForJob, recordCaptainDispatchCancellation } from "../services/captain-dispatch-v2.service.js";
+import { buildPickupWaitingCancelPatch } from "../lib/pickupWaitingChargePolicy.js";
+import { createRide, createRideQuote, getActiveCustomerRide, transitionRide, rotateRidePickupCode, markRidePaymentByCustomer, createRidePaymentDispute, changeRidePaymentMethod, customerRidePayload, getRidePickupWaitingSnapshot } from "../services/ride.service.js";
 
 const router = Router();
 router.post("/rides/quote", authenticate, authorize("CUSTOMER"), asyncHandler(async (req, res) => {
@@ -31,7 +34,7 @@ router.get("/rides/customer/active", authenticate, authorize("CUSTOMER"), asyncH
 }));
 router.get("/rides/customer", authenticate, authorize("CUSTOMER"), asyncHandler(async (req, res) => {
   const customer = await requireCustomer(req);
-  ok(res, await RideBooking.find({ customerId: customer._id }).select("_id bookingNumber status pickup destination distanceKm estimatedFarePaise finalFarePaise paymentMethod paymentStatus fareStatus fareReviewReason actualDistanceKm distanceSource completionGpsStatus completionGpsCheckedAt completionGpsDestinationDistanceMeters createdAt completedAt").sort({ createdAt: -1 }).limit(100).lean());
+  ok(res, await RideBooking.find({ customerId: customer._id }).select("_id bookingNumber status pickup destination distanceKm estimatedFarePaise finalFarePaise paymentMethod paymentStatus fareStatus fareReviewReason actualDistanceKm distanceSource completionGpsStatus completionGpsCheckedAt completionGpsDestinationDistanceMeters pickupArrivalPinVerifiedAt pickupWaitingStartedAt pickupWaitingStoppedAt pickupWaitingElapsedSeconds pickupWaitingChargeableMinutes pickupWaitingChargePaise pickupWaitingStatus createdAt completedAt").sort({ createdAt: -1 }).limit(100).lean());
 }));
 router.post("/rides/customer/:rideId/pickup-pin/rotate", authenticate, authorize("CUSTOMER"), asyncHandler(async (req, res) => {
   const customer = await requireCustomer(req);
@@ -39,27 +42,37 @@ router.post("/rides/customer/:rideId/pickup-pin/rotate", authenticate, authorize
 }));
 router.get("/rides/customer/:rideId", authenticate, authorize("CUSTOMER"), asyncHandler(async (req, res) => {
   const customer = await requireCustomer(req);
-  const ride = await RideBooking.findOne({ _id: routeParam(req, "rideId"), customerId: customer._id }).select("_id bookingNumber customerId status pickup destination distanceKm estimatedFarePaise finalFarePaise paymentMethod paymentStatus paymentCollectionTiming fareStatus fareReviewReason actualDistanceKm distanceSource completionGpsStatus completionGpsCheckedAt completionGpsDestinationDistanceMeters pricingVersion assignedCaptainPaymentDestination captainId cancellation createdAt updatedAt assignedAt startedAt completedAt").populate("captainId", "name photoUrl rating phone").lean();
+  const ride = await RideBooking.findOne({ _id: routeParam(req, "rideId"), customerId: customer._id })
+    .select("_id bookingNumber customerId status pickup destination distanceKm estimatedFarePaise finalFarePaise paymentMethod paymentStatus paymentCollectionTiming fareStatus fareReviewReason actualDistanceKm distanceSource completionGpsStatus completionGpsCheckedAt completionGpsDestinationDistanceMeters pricingVersion assignedCaptainPaymentDestination captainId cancellation createdAt updatedAt assignedAt startedAt completedAt pickupArrivalPinVerifiedAt pickupWaitingStartedAt pickupWaitingStoppedAt pickupWaitingElapsedSeconds pickupWaitingChargeableMinutes pickupWaitingChargePaise pickupWaitingStatus +pickupArrivalPinEncrypted +pickupCodeEncrypted pickupCodeVerifiedAt")
+    .populate("captainId", "name photoUrl rating phone").lean();
   if (!ride) throw new HttpError(404, "Ride not found", "RIDE_NOT_FOUND");
-  ok(res, ride);
+  ok(res, customerRidePayload(ride));
 }));
 router.post("/rides/customer/:rideId/cancel", authenticate, authorize("CUSTOMER"), asyncHandler(async (req, res) => {
   const customer = await requireCustomer(req);
   const body = z.object({ reason: z.string().min(2).max(300) }).parse(req.body);
   const ride = await inTransaction(async (session) => {
-    const current = await RideBooking.findOneAndUpdate(
-      { _id: routeParam(req, "rideId"), customerId: customer._id, status: { $in: ["REQUESTED", "SEARCHING_CAPTAIN", "CAPTAIN_ACCEPTED", "CAPTAIN_ARRIVING", "CAPTAIN_ARRIVED"] } },
-      { $set: { status: "CANCELLED", cancellation: { reason: body.reason, cancelledBy: customer._id, cancelledAt: new Date() }, offeredCaptainIds: [], offerExpiresAt: null }, $unset: { activeCustomerKey: "" } },
-      { new: true, session },
-    );
+    const current = await RideBooking.findOne({ _id: routeParam(req, "rideId"), customerId: customer._id, status: { $in: ["REQUESTED", "SEARCHING_CAPTAIN", "CAPTAIN_ACCEPTED", "CAPTAIN_ARRIVING", "CAPTAIN_ARRIVED"] } }).session(session);
     if (!current) throw new HttpError(409, "Ride can no longer be cancelled", "RIDE_NOT_CANCELLABLE");
+    const cancelledAt = new Date();
+    const waitingCancellation = buildPickupWaitingCancelPatch(current.pickupWaitingStartedAt, cancelledAt);
+    current.status = "CANCELLED";
+    current.cancellation = { reason: body.reason, cancelledBy: customer._id, cancelledAt } as any;
+    current.offeredCaptainIds = [];
+    current.offerExpiresAt = null;
+    Object.assign(current, waitingCancellation);
+    current.activeCustomerKey = undefined;
+    await current.save({ session });
+    const releasedOfferCaptainIds = await cancelCaptainDispatchOffersForJob({ jobId: String(current._id), jobType: "BIKE_RIDE", actor: "CUSTOMER", reasonCategory: "CUSTOMER" }, session);
     if (current.captainId) {
-      const released = await Captain.updateOne({ _id: current.captainId, activeJobId: current._id }, { $set: { activeJobId: null, isAvailable: true } }, { session });
+      const released = await Captain.updateOne({ _id: current.captainId, activeJobId: current._id }, { $set: { activeJobId: null, isAvailable: true, lastIdleStartedAt: cancelledAt } }, { session });
       if (released.modifiedCount !== 1) throw new HttpError(409, "Captain assignment could not be released safely", "CAPTAIN_ASSIGNMENT_CONFLICT");
+      await recordCaptainDispatchCancellation({ jobId: String(current._id), jobType: "BIKE_RIDE", captainId: String(current.captainId), actor: "CUSTOMER", reasonCategory: "CUSTOMER" }, session);
     }
-    return current;
+    return { ride: current, releasedCaptainIds: [...releasedOfferCaptainIds, ...(current.captainId ? [String(current.captainId)] : [])] };
   });
-  ok(res, customerRidePayload(ride));
+  for (const captainId of new Set(ride.releasedCaptainIds)) await syncCaptainGeoMembership(captainId).catch(() => undefined);
+  ok(res, customerRidePayload(ride.ride));
 }));
 router.post("/rides/customer/:rideId/payment-method", authenticate, authorize("CUSTOMER"), asyncHandler(async (req, res) => {
   const customer = await requireCustomer(req);

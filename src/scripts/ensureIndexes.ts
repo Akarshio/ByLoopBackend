@@ -1,8 +1,9 @@
 import mongoose from "mongoose";
 import { connectDatabase, disconnectDatabase } from "../db/connection.js";
-import { CaptainRideEarningAdjustment, RideBooking, RideQuote } from "../models/index.js";
+import { CaptainRideEarningAdjustment, IncentivePayout, RideBooking, RideQuote } from "../models/index.js";
 import { planRideQuoteTtlIndexMigration } from "../lib/rideQuoteIndexMigration.js";
 import { planRideAdjustmentIndexMigration } from "../lib/rideAdjustmentIndexMigration.js";
+import { planIncentivePayoutIndexMigration } from "../lib/incentivePayoutIndexMigration.js";
 
 const ACTIVE = ["REQUESTED", "SEARCHING_CAPTAIN", "CAPTAIN_ACCEPTED", "CAPTAIN_ARRIVING", "CAPTAIN_ARRIVED", "RIDE_STARTED"];
 const TERMINAL = ["RIDE_COMPLETED", "CANCELLED", "NO_CAPTAIN", "EXPIRED"];
@@ -39,6 +40,30 @@ async function migrateRideQuoteTtlIndex() {
   });
   if (ttlRows.length !== 1) {
     throw new Error(`RideQuote TTL migration verification failed: expected exactly one ${RIDE_QUOTE_TTL_SECONDS}-second expiresAt TTL index, found ${ttlRows.length}`);
+  }
+}
+
+async function migrateIncentivePayoutIndexes() {
+  const collection = IncentivePayout.collection;
+  let indexes: any[];
+  try {
+    indexes = await collection.indexes();
+  } catch (error: any) {
+    if (error?.code !== 26 && error?.codeName !== "NamespaceNotFound") throw error;
+    indexes = [];
+  }
+  const duplicateUnlockSources = await collection.aggregate([
+    { $match: { rangeUnlockEarningId: { $type: "objectId" } } },
+    { $group: { _id: "$rangeUnlockEarningId", ids: { $push: "$_id" }, count: { $sum: 1 } } },
+    { $match: { count: { $gt: 1 } } },
+  ]).toArray();
+  if (duplicateUnlockSources.length) {
+    throw new Error(`Cannot enforce one payout per Range Unlock earning: ${duplicateUnlockSources.length} earning(s) already have multiple payout records. Resolve manually: ${duplicateUnlockSources.map((x: any) => `${x._id}=[${x.ids.join(",")}]`).join("; ")}`);
+  }
+  const plan = planIncentivePayoutIndexMigration(indexes);
+  for (const indexName of plan.dropIndexNames) {
+    await collection.dropIndex(indexName);
+    console.info(`Dropped the exact legacy unique IncentivePayout ${indexName} index before replacing it with source-specific partial unique indexes`);
   }
 }
 
@@ -80,6 +105,7 @@ try {
   await connectDatabase();
   await migrateRideQuoteTtlIndex();
   await migrateRideAdjustmentIndexes();
+  await migrateIncentivePayoutIndexes();
 
   // Preflight before building the unique partial index. Never choose a winner
   // automatically if legacy data already contains multiple active rides.
