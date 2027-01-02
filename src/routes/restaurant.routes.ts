@@ -10,6 +10,7 @@ import { audit } from "../services/audit.service.js";
 import { inTransaction } from "../lib/transaction.js";
 import { invalidateOutletAvailabilityCache, invalidateRestaurantProfileWriteCache, invalidateMenuItemWriteCache } from "../services/redis-cache-invalidation.service.js";
 import { getAuthorizedRestaurantOutletIds } from "../services/restaurantAccess.service.js";
+import { validateCoordinate } from "../lib/distance.js";
 
 const router = Router();
 router.use(authenticate, authorize("RESTAURANT_OWNER", "RESTAURANT_MANAGER"));
@@ -51,7 +52,11 @@ router.patch("/restaurant/profile", asyncHandler(async (req, res) => {
     cuisine: z.string().trim().max(300).optional(),
     address: z.string().trim().min(5).max(500).optional(),
     isPureVeg: z.boolean().optional(),
-  }).refine(value => Object.keys(value).length > 0, "At least one profile field is required").parse(req.body);
+    latitude: z.number().finite().min(-90).max(90).optional(),
+    longitude: z.number().finite().min(-180).max(180).optional(),
+  }).refine(value => Object.keys(value).length > 0, "At least one profile field is required")
+    .refine(value => (value.latitude === undefined) === (value.longitude === undefined), "Latitude and longitude must be supplied together").parse(req.body);
+  const coordinates = body.latitude === undefined ? null : validateCoordinate({ latitude: body.latitude, longitude: body.longitude }, "outlet coordinates");
   const result = await inTransaction(async session => {
     if (body.name !== undefined || body.cuisine !== undefined) {
       await Restaurant.updateOne({ _id: staff.restaurantId }, { $set: {
@@ -59,10 +64,11 @@ router.patch("/restaurant/profile", asyncHandler(async (req, res) => {
         ...(body.cuisine !== undefined ? { cuisine: body.cuisine } : {}),
       } }, { session });
     }
-    if (body.address !== undefined || body.isPureVeg !== undefined) {
+    if (body.address !== undefined || body.isPureVeg !== undefined || coordinates) {
       await RestaurantOutlet.updateOne({ _id: outlet._id, restaurantId: staff.restaurantId }, { $set: {
         ...(body.address !== undefined ? { address: body.address } : {}),
         ...(body.isPureVeg !== undefined ? { isPureVeg: body.isPureVeg } : {}),
+        ...(coordinates ? { latitude: coordinates.latitude, longitude: coordinates.longitude, location: { type: "Point", coordinates: [coordinates.longitude, coordinates.latitude] } } : {}),
       } }, { session });
     }
     const [restaurant, updatedOutlet] = await Promise.all([

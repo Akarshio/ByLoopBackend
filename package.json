@@ -13,9 +13,14 @@
     "worker:dev": "tsx watch src/worker.ts",
     "worker:start": "node dist/worker.js",
     "typecheck": "node --max-old-space-size=4096 ./node_modules/typescript/bin/tsc --noEmit -p tsconfig.json",
-    "test": "tsx --test src/tests/*.test.ts",
+    "test": "tsx --test src/tests/*.test.ts && node --experimental-strip-types --experimental-loader ./src/tests/ts-extension-loader.mjs --test src/tests/*.test.mjs",
     "indexes": "tsx src/scripts/ensureIndexes.ts",
-    "admin:bootstrap": "tsx src/scripts/bootstrapAdmin.ts"
+    "admin:bootstrap": "tsx src/scripts/bootstrapAdmin.ts",
+    "performance:food-routes": "node --experimental-strip-types --experimental-loader ./src/tests/ts-extension-loader.mjs src/scripts/benchmarkFoodRoutes.mjs",
+    "indexes:captain-dispatch": "tsx src/scripts/ensureCaptainDispatchIndexes.ts",
+    "captains:vehicle-readiness": "tsx src/scripts/captainVehicleReadiness.ts",
+    "test:captain-dispatch": "node --experimental-strip-types --experimental-loader ./src/tests/ts-extension-loader.mjs --test src/tests/captain-matching.test.mjs src/tests/redis-dispatch-geo.test.mjs src/tests/google-food-routes-client.test.mjs src/tests/captain-offer-reconciliation.test.mjs src/tests/captain-vehicle-direction.test.mjs src/tests/durable-worker-health.test.mjs src/tests/customer-captain-location-status.test.mjs src/tests/captain-location-checkpoint-policy.test.mjs src/tests/captain-location-checkpoint-write.test.mjs src/tests/captain-geo-candidate-policy.test.mjs src/tests/captain-dispatch-eligibility-version.test.mjs",
+    "test:restaurant-outlet-map": "node --test src/tests/restaurant-outlet-map-coordinates.test.mjs"
   },
   "dependencies": {
     "@upstash/ratelimit": "^2.0.8",
